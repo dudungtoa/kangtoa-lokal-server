@@ -1,0 +1,8 @@
+{
+  "app_name": "KLS (KangToa Lokal Server)",
+  "version": "0.1.0-alpha",
+  "channel": "alpha",
+  "repo": "dudungtoa/kangtoa-lokal-server",
+  "developer_url": "https://dudungtoa.github.io/my-cv/",
+  "release_notes": "Fase 1: UI Modern (Mode Minimalis & Mode Normal), Ping Monitor real-time, Speed Test terintegrasi, Panduan Pengguna, dan Kredit Developer."
+}
