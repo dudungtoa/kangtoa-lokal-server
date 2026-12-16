@@ -1,14 +1,16 @@
 from datetime import datetime
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-    QStackedWidget, QTextEdit, QVBoxLayout, QWidget
+    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QStackedWidget, QTextEdit, QVBoxLayout, QWidget
 )
 from core.config_manager import add_speedtest_record
 from core.speed_test import SpeedTestWorker
+from core.updater import run_auto_update_script
 from ui.about_dialog import AboutDialog
 from ui.help_drawer import HelpDialog
 from ui.styles import get_theme_qss
+from ui.update_dialog import UpdateDialog
 from ui.widgets import LogoAvatar, SpeedGaugeWidget, WifiPingIcon
 
 
@@ -328,13 +330,27 @@ class MainWindow(QWidget):
 
         about_btn = QPushButton("Tentang && Portofolio Developer")
         about_btn.setObjectName("PrimaryBtn")
-        about_btn.clicked.connect(lambda: AboutDialog(self.version_info, self._theme, self).exec())
+        about_btn.clicked.connect(self._open_about_dialog)
 
         btn_row.addWidget(clear_btn)
         btn_row.addWidget(about_btn, 1)
         layout.addLayout(btn_row)
 
         return page
+
+    def _open_about_dialog(self):
+        dlg = AboutDialog(self.version_info, self._theme, self)
+        dlg.update_found.connect(self.prompt_update)
+        dlg.exec()
+
+    def prompt_update(self, update_info: dict):
+        self.append_log(f"Pembaruan ditemukan: v{update_info.get('version')}")
+        dlg = UpdateDialog(update_info, self.version_info.get("version", "0.1.0-alpha"), self._theme, self)
+        if dlg.exec():
+            self.append_log("Menjalankan proses pembaruan otomatis...")
+            run_auto_update_script(update_info.get("repo", "dudungtoa/kangtoa-lokal-server"))
+            self.close()
+            QApplication.quit()
 
     def append_log(self, message: str):
         ts = datetime.now().strftime("%H:%M:%S")

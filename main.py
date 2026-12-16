@@ -1,11 +1,12 @@
 import os
 import sys
-from PySide6.QtCore import Qt, QRectF
+from PySide6.QtCore import Qt, QRectF, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from core.config_manager import load_config, load_version_info, save_config
 from core.ping_monitor import PingWorker
+from core.updater import UpdateChecker
 from ui.help_drawer import OnboardingDialog
 from ui.main_window import MainWindow
 from ui.pill_window import PillWindow
@@ -128,6 +129,10 @@ def run_gui():
         cfg = load_config()
         cfg["first_run"] = False
         save_config(cfg)
+
+    updater = UpdateChecker(version_info)
+    updater.update_available.connect(main_win.prompt_update)
+    QTimer.singleShot(3000, updater.start)
 
     sys.exit(app.exec())
 
