@@ -55,5 +55,3 @@ Proyek ini memakai lisensi **MIT License**. Anda bebas mengunduh, memakai di kan
 
 * **Portofolio dan Kontak:** https://dudungtoa.github.io/my-cv/
 * **Repositori GitHub:** https://github.com/dudungtoa/kangtoa-lokal-server
-'@
-[System.IO.File]::WriteAllText((Join-Path (Get-Location) 'README.md'), $readme, (New-Object System.Text.UTF8Encoding($false)))
