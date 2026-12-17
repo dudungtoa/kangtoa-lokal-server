@@ -40,7 +40,7 @@ Saya membangun **KLS (KangToa Lokal Server)** sebagai proyek open source gratis 
 Pastikan komputer Anda sudah memasang **Git** dan **Python 3.10 atau versi lebih baru**. Buka **Command Prompt (CMD)**, salin perintah satu baris berikut, tempel, lalu tekan **Enter**:
 
 ```cmd
-git clone [https://github.com/dudungtoa/kangtoa-lokal-server.git](https://github.com/dudungtoa/kangtoa-lokal-server.git) && cd kangtoa-lokal-server && install.bat
+git clone https://github.com/dudungtoa/kangtoa-lokal-server.git && cd kangtoa-lokal-server && install.bat
 ```
 
 Skrip `install.bat` menyiapkan virtual environment, memasang seluruh dependensi, membuat peluncur `run_kls.bat`, menambahkan pintasan Desktop, dan langsung membuka aplikasi.
