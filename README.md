@@ -1,3 +1,4 @@
+$readme = @'
 <p align="center">
   <img src="assets/logo-kangtoa.png" width="130" alt="Logo KLS KangToa Lokal Server" />
 </p>
@@ -18,26 +19,41 @@
 ---
 
 ## Latar Belakang dan Tujuan Pembuatan
-Operasional kantor modern sering terhambat oleh masalah teknis yang berulang. Koneksi Wi-Fi tiba-tiba melambat tanpa indikator jelas, fitur sharing printer Windows gagal terhubung karena pembaruan sistem, dan pengiriman file antar perangkat membutuhkan kabel atau aplikasi pihak ketiga yang rumit.
+Operasional kantor sering terhambat oleh masalah jaringan yang berulang. Koneksi Wi-Fi melambat tanpa indikator jelas, sharing printer Windows gagal tersambung setelah pembaruan sistem, dan pengiriman file antar perangkat menuntut kabel atau aplikasi tambahan yang rumit.
 
-Saya membangun **KLS (KangToa Lokal Server)** sebagai proyek open source gratis untuk menyatukan seluruh kebutuhan infrastruktur jaringan lokal ke dalam satu aplikasi desktop yang ringan. Aplikasi ini membantu tim operasional kantor, toko ritel, sekolah, maupun instansi mengelola jaringan secara mandiri tanpa biaya lisensi.
+Saya membangun **KLS (KangToa Lokal Server)** sebagai proyek open source gratis agar tim kantor, toko ritel, sekolah, maupun instansi dapat mengelola jaringan lokal dari satu aplikasi desktop yang ringan tanpa biaya lisensi.
 
 ## Fitur Utama
-* **Antarmuka Modern (Mode Minimalis & Mode Normal):** Mengadopsi desain ala Telegram dan macOS dengan dukungan tema Dark Mode dan Light Mode. Pengguna dapat mengecilkan aplikasi menjadi bilah melayang (floating pill) yang bebas digeser ke sudut layar mana saja.
-* **Ping Monitor Real-Time:** Memantau latensi koneksi internet setiap 3 detik ke server publik (`1.1.1.1` dan `8.8.8.8`) menggunakan indikator warna hijau, kuning, dan merah.
-* **Speed Test Terintegrasi:** Mengukur kecepatan unduh (download), unggah (upload), latensi, serta mendeteksi informasi ISP dan IP publik secara langsung.
-* **Panduan Kontekstual (`?`):** Menyediakan tombol bantuan di setiap kartu fitur yang menjelaskan fungsi, syarat aktif, dan langkah penggunaan bagi pengguna pemula.
+* **Antarmuka Modern (Mode Minimalis dan Mode Normal):** Mendukung Dark Mode dan Light Mode dengan desain ala Telegram dan macOS. Pengguna dapat mengecilkan aplikasi menjadi bilah melayang (floating pill) yang bebas berpindah posisi di layar.
+* **Ping Monitor Real-Time:** Memantau latensi koneksi internet setiap 3 detik ke server publik (`1.1.1.1` dan `8.8.8.8`) memakai indikator warna hijau, kuning, dan merah.
+* **Speed Test Terintegrasi:** Mengukur kecepatan unduh (download), unggah (upload), latensi, nama ISP, dan IP publik langsung dari aplikasi.
+* **Panduan Kontekstual (`?`):** Menyediakan tombol bantuan di setiap kartu fitur untuk menjelaskan fungsi, syarat aktif, dan langkah penggunaan.
+* **Auto-Update GitHub dan Uninstall Bersih:** Memeriksa versi terbaru langsung dari GitHub serta menyediakan tombol uninstall di menu Tentang (termasuk file cadangan `uninstall.bat`).
 
 ## Peta Jalan Pengembangan (Roadmap)
-* **Fase 1 (`v0.1.0-alpha` - Selesai):** Fondasi UI modern (Dark/Light Mode, Floating Pill), Ping Monitor, Speed Test, Panduan Pengguna, dan Kredit Pengembang.
+* **Fase 1 (`v0.1.0-alpha` - Selesai):** Fondasi UI modern (Dark/Light Mode, Floating Pill), Ping Monitor, Speed Test, Panduan Pengguna, Kredit Pengembang, Auto-Update GitHub, dan opsi Uninstall bersih.
 * **Fase 2 (`v0.2.0-beta`):** Otomasi Sharing Printer lokal (Auto-Role Host/Client, filter printer virtual, perbaikan firewall dan registry) serta transfer file dan folder yang kompatibel dengan protokol LocalSend.
 * **Fase 3 (`v0.3.0-beta`):** Kontrol jadwal Auto-Reboot Router (terkunci hingga kredensial diverifikasi) dan sinkronisasi folder terjadwal ke Google Drive di luar jam kerja.
-* **Fase 4 (`v1.0.0`):** Jembatan VPS (Bridge Mode) untuk kendali lintas cabang, relay file besar di atas 100 MB, cetak jarak jauh lintas jaringan, sistem auto-update GitHub, dan installer Windows `.exe`.
+* **Fase 4 (`v1.0.0`):** Jembatan VPS (Bridge Mode) untuk kendali lintas cabang, relay file besar di atas 100 MB, cetak jarak jauh lintas jaringan, dan installer Windows `.exe`.
 
 ## Cara Instalasi Lewat CMD (Windows)
-Pastikan komputer Anda sudah terpasang **Git** dan **Python 3.10 atau versi lebih baru**. Buka CMD atau PowerShell, lalu jalankan perintah berikut:
+Pastikan komputer Anda sudah memasang **Git** dan **Python 3.10 atau versi lebih baru**. Buka **Command Prompt (CMD)**, salin perintah satu baris berikut, tempel, lalu tekan **Enter**:
 
-```bash
-git clone [https://github.com/dudungtoa/kangtoa-lokal-server.git](https://github.com/dudungtoa/kangtoa-lokal-server.git)
-cd kangtoa-lokal-server
-install.bat
+```cmd
+git clone [https://github.com/dudungtoa/kangtoa-lokal-server.git](https://github.com/dudungtoa/kangtoa-lokal-server.git) && cd kangtoa-lokal-server && install.bat
+```
+
+Skrip `install.bat` menyiapkan virtual environment, memasang seluruh dependensi, membuat peluncur `run_kls.bat`, menambahkan pintasan Desktop, dan langsung membuka aplikasi.
+
+*(Catatan: Jika Anda memakai **Windows PowerShell** bawaan Windows 10, jalankan perintah ini: `git clone https://github.com/dudungtoa/kangtoa-lokal-server.git; cd kangtoa-lokal-server; .\install.bat`)*
+
+## Kontribusi Open Source
+Proyek ini memakai lisensi **MIT License**. Anda bebas mengunduh, memakai di kantor, memodifikasi, dan mengirim fitur baru lewat Pull Request di repositori ini.
+
+## Pengembang dan Konsultasi Proyek
+**KangToa** mengembangkan proyek ini secara terbuka. Kunjungi tautan berikut untuk konsultasi sistem jaringan, otomasi alur kerja kantor, atau kolaborasi perangkat lunak:
+
+* **Portofolio dan Kontak:** https://dudungtoa.github.io/my-cv/
+* **Repositori GitHub:** https://github.com/dudungtoa/kangtoa-lokal-server
+'@
+[System.IO.File]::WriteAllText((Join-Path (Get-Location) 'README.md'), $readme, (New-Object System.Text.UTF8Encoding($false)))
