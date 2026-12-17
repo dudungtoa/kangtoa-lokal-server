@@ -6,11 +6,15 @@ from ui.widgets import LogoAvatar, WifiPingIcon
 
 class PillWindow(QWidget):
     expand_requested = Signal()
+    open_tab_requested = Signal(int)
     minimize_tray_requested = Signal()
     position_changed = Signal(list)
 
     def __init__(self, theme="dark", initial_pos=None):
         super().__init__()
+        self._theme = theme
+        self._printer_active = False
+        self._ls_state = "off"
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(get_theme_qss(theme))
@@ -24,7 +28,7 @@ class PillWindow(QWidget):
         pill.setFixedHeight(44)
         layout = QHBoxLayout(pill)
         layout.setContentsMargins(10, 4, 10, 4)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         tray_btn = QPushButton("✕")
         tray_btn.setObjectName("IconBtn")
@@ -44,6 +48,18 @@ class PillWindow(QWidget):
         self.ping_label.setStyleSheet("font-weight: 700; font-size: 12px; color: #22C55E;")
         layout.addWidget(self.ping_label)
 
+        self.printer_btn = QPushButton("PRT")
+        self.printer_btn.setToolTip("Buka modul Sharing Printer")
+        self.printer_btn.setFixedHeight(22)
+        self.printer_btn.clicked.connect(lambda: self.open_tab_requested.emit(2))
+        layout.addWidget(self.printer_btn)
+
+        self.ls_btn = QPushButton("LS")
+        self.ls_btn.setToolTip("Buka modul Transfer File (LocalSend)")
+        self.ls_btn.setFixedHeight(22)
+        self.ls_btn.clicked.connect(lambda: self.open_tab_requested.emit(3))
+        layout.addWidget(self.ls_btn)
+
         expand_btn = QPushButton("⛶")
         expand_btn.setObjectName("IconBtn")
         expand_btn.setFixedSize(26, 26)
@@ -52,13 +68,44 @@ class PillWindow(QWidget):
         layout.addWidget(expand_btn)
 
         root.addWidget(pill)
+        self._refresh_badges()
         self.adjustSize()
 
         if initial_pos and len(initial_pos) == 2:
             self.move(initial_pos[0], initial_pos[1])
 
+    def _badge_qss(self, fg: str) -> str:
+        bg = "#F1F5F9" if self._theme == "light" else "#0E1621"
+        return (
+            f"background-color: {bg}; color: {fg}; border: 1px solid {fg}; "
+            "border-radius: 7px; padding: 1px 6px; font-size: 9px; font-weight: 700;"
+        )
+
+    def _refresh_badges(self):
+        prt_color = "#0284C7" if self._printer_active else "#64748B"
+        self.printer_btn.setStyleSheet(self._badge_qss(prt_color))
+        if self._ls_state == "busy":
+            ls_color = "#D97706"
+        elif self._ls_state == "on":
+            ls_color = "#16A34A"
+        else:
+            ls_color = "#64748B"
+        self.ls_btn.setStyleSheet(self._badge_qss(ls_color))
+
     def apply_theme(self, theme: str):
+        self._theme = theme
         self.setStyleSheet(get_theme_qss(theme))
+        self._refresh_badges()
+
+    def update_printer_status(self, active: bool, tooltip: str):
+        self._printer_active = bool(active)
+        self.printer_btn.setToolTip(tooltip)
+        self._refresh_badges()
+
+    def update_localsend_status(self, state: str, tooltip: str):
+        self._ls_state = state
+        self.ls_btn.setToolTip(tooltip)
+        self._refresh_badges()
 
     def update_ping(self, latency_ms: int, status_label: str, color_hex: str):
         self.wifi_icon.set_status(color_hex, active=(latency_ms >= 0))

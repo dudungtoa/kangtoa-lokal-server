@@ -1,0 +1,715 @@
+import ctypes
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+from PySide6.QtCore import QThread, Signal
+
+DISCOVERY_PORT = 53319
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+VIRTUAL_PRINTER_KEYWORDS = (
+    "microsoft print to pdf",
+    "microsoft xps",
+    "fax",
+    "onenote",
+    "adobe pdf",
+    "foxit",
+    "cutepdf",
+    "nitro",
+    "primopdf",
+    "dopdf",
+    "bullzip",
+    "anydesk",
+    "teamviewer",
+    "webex",
+    "snagit",
+    "root print queue",
+)
+
+VIRTUAL_PORT_PREFIXES = (
+    "portprompt:",
+    "file:",
+    "fax:",
+    "nul:",
+    "xps",
+    "\\\\",
+)
+
+
+def is_windows() -> bool:
+    return os.name == "nt"
+
+
+def is_admin() -> bool:
+    if not is_windows():
+        return os.geteuid() == 0 if hasattr(os, "geteuid") else False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _ps_quote(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def sanitize_share_name(printer_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", printer_name).strip("_")
+    return clean[:32] if clean else "KLS_Printer"
+
+
+def _run_cmd(cmd: list, timeout: int = 20) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+        timeout=timeout,
+    )
+
+
+def _run_timed(cmd: list, timeout: int = 20) -> tuple:
+    t0 = time.perf_counter()
+    res = _run_cmd(cmd, timeout=timeout)
+    return res, round(time.perf_counter() - t0, 2)
+
+
+def _reg_dword_equals(key_path: str, value_name: str, expected: int) -> bool:
+    try:
+        res = _run_cmd(["reg", "query", key_path, "/v", value_name], timeout=6)
+        if res.returncode != 0:
+            return False
+        match = re.search(r"REG_DWORD\s+(0x[0-9a-fA-F]+|\d+)", res.stdout, re.IGNORECASE)
+        if not match:
+            return False
+        return int(match.group(1), 0) == expected
+    except Exception:
+        return False
+
+
+def _firewall_rule_exists(rule_name: str, required_token: str = "") -> bool:
+    try:
+        res = _run_cmd(
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"],
+            timeout=6,
+        )
+        if res.returncode != 0:
+            return False
+        if required_token and required_token not in res.stdout:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _get_spooler_state() -> str:
+    try:
+        res = _run_cmd(["sc.exe", "query", "spooler"], timeout=6)
+        if res.returncode != 0:
+            return "UNKNOWN"
+        match = re.search(r"STATE\s*:\s*\d+\s+(\w+)", res.stdout, re.IGNORECASE)
+        return match.group(1).upper() if match else "UNKNOWN"
+    except Exception:
+        return "UNKNOWN"
+
+
+def _restart_spooler(emit) -> None:
+    t0 = time.perf_counter()
+    emit(82, "Menghentikan layanan Print Spooler...", "Menghentikan Print Spooler...")
+    try:
+        _run_cmd(["sc.exe", "stop", "spooler"], timeout=10)
+    except Exception as e:
+        emit(85, "Menunggu Print Spooler berhenti...", f"Peringatan stop spooler: {e}")
+
+    deadline = time.perf_counter() + 8.0
+    while time.perf_counter() < deadline:
+        if _get_spooler_state() == "STOPPED":
+            break
+        time.sleep(0.5)
+
+    emit(90, "Menjalankan ulang Print Spooler...", "Menjalankan ulang Print Spooler...")
+    try:
+        _run_cmd(["sc.exe", "start", "spooler"], timeout=10)
+    except Exception as e:
+        emit(92, "Memeriksa status Print Spooler...", f"Peringatan start spooler: {e}")
+
+    state = _get_spooler_state()
+    deadline = time.perf_counter() + 12.0
+    while state != "RUNNING" and time.perf_counter() < deadline:
+        time.sleep(0.5)
+        state = _get_spooler_state()
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    if state == "RUNNING":
+        emit(96, "Print Spooler aktif kembali.", f"Print Spooler aktif ({elapsed} dtk).")
+    else:
+        emit(
+            96,
+            f"Status Print Spooler: {state}.",
+            f"Peringatan: status Print Spooler masih {state} setelah {elapsed} dtk.",
+        )
+
+
+def get_local_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        return ip or "127.0.0.1"
+    except Exception:
+        return "127.0.0.1"
+
+
+def _get_broadcast_targets(local_ip: str) -> list:
+    targets = ["255.255.255.255"]
+    parts = local_ip.split(".")
+    if len(parts) == 4 and not local_ip.startswith("127."):
+        subnet_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+        if subnet_bcast not in targets:
+            targets.append(subnet_bcast)
+    return targets
+
+
+def is_physical_printer(name: str, port_name: str) -> bool:
+    name_low = (name or "").strip().lower()
+    port_low = (port_name or "").strip().lower()
+    if not name_low or name_low.startswith("\\\\"):
+        return False
+    if any(kw in name_low for kw in VIRTUAL_PRINTER_KEYWORDS):
+        return False
+    if any(port_low.startswith(prefix) for prefix in VIRTUAL_PORT_PREFIXES):
+        return False
+    return True
+
+
+def detect_physical_printers() -> list:
+    if not is_windows():
+        return []
+
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName | "
+        "ConvertTo-Json -Compress"
+    )
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=15,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        data = json.loads(res.stdout.strip())
+        if isinstance(data, dict):
+            data = [data]
+    except Exception:
+        return []
+
+    physical = []
+    for item in data:
+        name = str(item.get("Name") or "").strip()
+        port = str(item.get("PortName") or "").strip()
+        if not is_physical_printer(name, port):
+            continue
+        existing_share = str(item.get("ShareName") or "").strip()
+        physical.append({
+            "name": name,
+            "port": port,
+            "shared": bool(item.get("Shared", False)),
+            "share_name": existing_share or sanitize_share_name(name),
+            "driver": str(item.get("DriverName") or ""),
+        })
+
+    physical.sort(key=lambda p: (p["name"].lower(), p["port"].lower()))
+    return physical
+
+
+def get_print_jobs(printer_name: str) -> list:
+    """Membaca daftar antrian job cetak pada satu printer lokal Windows."""
+    if not is_windows() or not printer_name:
+        return []
+
+    ps_name = _ps_quote(printer_name)
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$jobs = Get-PrintJob -PrinterName '{ps_name}' -ErrorAction SilentlyContinue; "
+        "if ($jobs) { "
+        "$jobs | Select-Object Id, DocumentName, UserName, ComputerName, JobStatus, TotalPages, PagesPrinted, SubmittedTime | "
+        "ConvertTo-Json -Compress "
+        "}"
+    )
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=12,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        data = json.loads(res.stdout.strip())
+        if isinstance(data, dict):
+            data = [data]
+    except Exception:
+        return []
+
+    jobs = []
+    for item in data:
+        total_pages = int(item.get("TotalPages") or 0)
+        pages_printed = int(item.get("PagesPrinted") or 0)
+        jobs.append({
+            "id": int(item.get("Id") or 0),
+            "printer_name": printer_name,
+            "document": str(item.get("DocumentName") or "Dokumen tanpa nama"),
+            "user": str(item.get("UserName") or "-"),
+            "origin": str(item.get("ComputerName") or item.get("UserName") or "Lokal"),
+            "status": str(item.get("JobStatus") or "Spooling"),
+            "total_pages": total_pages,
+            "pages_printed": pages_printed,
+            "submitted": str(item.get("SubmittedTime") or ""),
+        })
+    jobs.sort(key=lambda j: j["id"])
+    return jobs
+
+
+def control_print_job(printer_name: str, job_id: int, action: str) -> tuple:
+    """Mengontrol job cetak: pause | resume | cancel | restart."""
+    if not is_windows():
+        return False, "Kontrol antrian cetak hanya berjalan di Windows."
+
+    action_map = {
+        "pause": "Suspend-PrintJob",
+        "resume": "Resume-PrintJob",
+        "cancel": "Remove-PrintJob",
+        "restart": "Restart-PrintJob",
+    }
+    cmdlet = action_map.get(action.lower())
+    if not cmdlet:
+        return False, f"Aksi job tidak dikenal: {action}"
+
+    ps_name = _ps_quote(printer_name)
+    ps_script = f"{cmdlet} -PrinterName '{ps_name}' -ID {int(job_id)} -ErrorAction Stop"
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return True, f"Aksi '{action}' berhasil untuk job #{job_id} pada {printer_name}."
+        err = (res.stderr or res.stdout).strip()
+        return False, f"Gagal menjalankan '{action}' pada job #{job_id}: {err}"
+    except Exception as e:
+        return False, f"Error kontrol job #{job_id}: {e}"
+
+
+def enable_host_sharing(printer_name: str, share_name: str = "", progress_cb=None) -> dict:
+    logs = []
+    t_total = time.perf_counter()
+
+    def emit(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if progress_cb:
+            try:
+                progress_cb(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Fitur Host Printer hanya berjalan di Windows."
+        emit(0, msg, msg)
+        return {"ok": False, "share_name": "", "logs": logs}
+
+    if not is_admin():
+        msg = "Jalankan KLS sebagai Administrator untuk mengaktifkan Sharing Printer, Firewall, dan Registry."
+        emit(0, msg, msg)
+        return {"ok": False, "share_name": "", "logs": logs}
+
+    final_share = sanitize_share_name(share_name or printer_name)
+    ps_name = _ps_quote(printer_name)
+    ps_share = _ps_quote(final_share)
+
+    emit(10, f"Menyiapkan konfigurasi '{final_share}'...", f"Validasi akses Admin selesai. Target share: {final_share}.")
+
+    emit(20, "Mengaktifkan sharing printer di Windows...")
+    try:
+        cmd = [
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f"Set-Printer -Name '{ps_name}' -Shared $true -ShareName '{ps_share}'",
+        ]
+        res, elapsed = _run_timed(cmd, timeout=30)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            msg = f"Gagal mengaktifkan share '{printer_name}': {err}"
+            emit(25, msg, msg)
+            return {"ok": False, "share_name": final_share, "logs": logs}
+        emit(35, "Sharing printer aktif.", f"Printer '{printer_name}' dibagikan sebagai '{final_share}' ({elapsed} dtk).")
+    except Exception as e:
+        msg = f"Error Set-Printer: {e}"
+        emit(25, msg, msg)
+        return {"ok": False, "share_name": final_share, "logs": logs}
+
+    emit(42, "Memeriksa kebijakan Registry sharing...")
+    reg_commands = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
+    ]
+    t_reg = time.perf_counter()
+    reg_changed = False
+    reg_ok = 0
+    for key_path, value_name, expected_val in reg_commands:
+        if _reg_dword_equals(key_path, value_name, expected_val):
+            reg_ok += 1
+            continue
+        try:
+            r = _run_cmd(
+                ["reg", "add", key_path, "/v", value_name, "/t", "REG_DWORD", "/d", str(expected_val), "/f"],
+                timeout=10,
+            )
+            if r.returncode == 0:
+                reg_ok += 1
+                reg_changed = True
+            else:
+                emit(48, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {(r.stderr or r.stdout).strip()}")
+        except Exception as e:
+            emit(48, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {e}")
+
+    reg_elapsed = round(time.perf_counter() - t_reg, 2)
+    if reg_changed:
+        emit(55, "Registry diperbarui.", f"Registry sharing diperbarui ({reg_ok}/{len(reg_commands)} kunci, {reg_elapsed} dtk).")
+    else:
+        emit(55, "Registry sudah sesuai.", f"Registry sudah sesuai ({reg_ok}/{len(reg_commands)} kunci, dilewati, {reg_elapsed} dtk).")
+
+    emit(62, "Memeriksa izin Firewall Windows...")
+    t_fw = time.perf_counter()
+    try:
+        fw_group, _ = _run_timed([
+            "netsh", "advfirewall", "firewall", "set", "rule",
+            "group=File and Printer Sharing", "new", "enable=Yes",
+        ], timeout=12)
+        if fw_group.returncode == 0:
+            emit(68, "Firewall File & Printer Sharing aktif.", "Izin Firewall 'File and Printer Sharing' aktif.")
+        elif not _firewall_rule_exists("KLS Printer SMB TCP 445", "445"):
+            fw_smb, _ = _run_timed([
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                "name=KLS Printer SMB TCP 445", "dir=in", "action=allow",
+                "protocol=TCP", "localport=445", "profile=private",
+            ], timeout=10)
+            if fw_smb.returncode == 0:
+                emit(68, "Firewall SMB TCP 445 aktif.", "Izin Firewall cadangan SMB TCP 445 (profil Private) ditambahkan.")
+            else:
+                emit(68, "Peringatan Firewall SMB.", "Peringatan: gagal membuka grup Firewall otomatis.")
+
+        if _firewall_rule_exists("KLS Printer Discovery UDP", str(DISCOVERY_PORT)):
+            fw_elapsed = round(time.perf_counter() - t_fw, 2)
+            emit(75, "Firewall UDP sudah aktif.", f"Aturan Firewall UDP {DISCOVERY_PORT} sudah aktif ({fw_elapsed} dtk).")
+        else:
+            fw_udp, _ = _run_timed([
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                "name=KLS Printer Discovery UDP", "dir=in", "action=allow",
+                "protocol=UDP", f"localport={DISCOVERY_PORT}", "profile=private",
+            ], timeout=10)
+            fw_elapsed = round(time.perf_counter() - t_fw, 2)
+            if fw_udp.returncode == 0:
+                emit(75, f"Port UDP {DISCOVERY_PORT} terbuka.", f"Port UDP {DISCOVERY_PORT} dibuka ({fw_elapsed} dtk).")
+            else:
+                emit(75, "Peringatan Firewall UDP.", f"Peringatan: gagal membuka UDP {DISCOVERY_PORT} ({fw_elapsed} dtk).")
+    except Exception as e:
+        emit(75, "Peringatan konfigurasi Firewall.", f"Peringatan konfigurasi Firewall: {e}")
+
+    spooler_state = _get_spooler_state()
+    if reg_changed or spooler_state != "RUNNING":
+        _restart_spooler(emit)
+    else:
+        emit(96, "Print Spooler sudah berjalan.", "Print Spooler sudah aktif (restart dilewati karena Registry tidak berubah).")
+
+    total_elapsed = round(time.perf_counter() - t_total, 2)
+    emit(100, f"Selesai! Share '{final_share}' aktif ({total_elapsed} dtk).", f"Konfigurasi '{final_share}' selesai dalam {total_elapsed} dtk.")
+    return {"ok": True, "share_name": final_share, "logs": logs}
+
+
+def disable_host_sharing(printer_name: str, progress_cb=None) -> dict:
+    """Menghentikan sharing printer fisik tertentu."""
+    logs = []
+
+    def emit(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if progress_cb:
+            try:
+                progress_cb(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Fitur Host Printer hanya berjalan di Windows."
+        emit(0, msg, msg)
+        return {"ok": False, "logs": logs}
+
+    if not is_admin():
+        msg = "Jalankan KLS sebagai Administrator untuk menghentikan Sharing Printer."
+        emit(0, msg, msg)
+        return {"ok": False, "logs": logs}
+
+    ps_name = _ps_quote(printer_name)
+    emit(30, f"Menghentikan sharing '{printer_name}'...", f"Menonaktifkan sharing printer: {printer_name}")
+    try:
+        res, elapsed = _run_timed([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f"Set-Printer -Name '{ps_name}' -Shared $false",
+        ], timeout=25)
+        if res.returncode == 0:
+            msg = f"Sharing printer '{printer_name}' berhasil dihentikan ({elapsed} dtk)."
+            emit(100, msg, msg)
+            return {"ok": True, "logs": logs}
+        err = (res.stderr or res.stdout).strip()
+        msg = f"Gagal menghentikan share '{printer_name}': {err}"
+        emit(100, msg, msg)
+        return {"ok": False, "logs": logs}
+    except Exception as e:
+        msg = f"Error menghentikan share '{printer_name}': {e}"
+        emit(100, msg, msg)
+        return {"ok": False, "logs": logs}
+
+
+def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> dict:
+    logs = []
+    t_total = time.perf_counter()
+
+    def emit(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if progress_cb:
+            try:
+                progress_cb(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Koneksi printer sharing hanya berjalan di Windows."
+        emit(0, msg, msg)
+        return {"ok": False, "logs": logs}
+
+    unc_path = f"\\\\{host_ip.strip()}\\{share_name.strip()}"
+    emit(15, f"Menyiapkan koneksi ke {unc_path}...", f"Menghubungkan ke {unc_path}...")
+
+    if is_admin():
+        key_guest = r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters"
+        if not _reg_dword_equals(key_guest, "AllowInsecureGuestAuth", 1):
+            emit(30, "Mengaktifkan izin SMB Guest lokal...")
+            try:
+                _run_cmd(
+                    ["reg", "add", key_guest, "/v", "AllowInsecureGuestAuth", "/t", "REG_DWORD", "/d", "1", "/f"],
+                    timeout=8,
+                )
+            except Exception:
+                pass
+
+    emit(55, f"Memasang printer {unc_path}...")
+    try:
+        res, elapsed = _run_timed([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f"Add-Printer -ConnectionName '{_ps_quote(unc_path)}'",
+        ], timeout=30)
+        if res.returncode == 0:
+            total_elapsed = round(time.perf_counter() - t_total, 2)
+            msg = f"Berhasil terhubung ke printer {unc_path} ({total_elapsed} dtk)."
+            emit(100, msg, msg)
+            return {"ok": True, "logs": logs}
+        err = (res.stderr or res.stdout).strip()
+        if err:
+            emit(70, "Mencoba jalur cadangan...", f"Add-Printer gagal ({elapsed} dtk), mencoba jalur cadangan: {err}")
+    except Exception as e:
+        emit(70, "Mencoba jalur cadangan...", f"Add-Printer error: {e}")
+
+    emit(82, "Menjalankan printui.dll...")
+    try:
+        fallback, elapsed = _run_timed(
+            ["rundll32", "printui.dll,PrintUIEntry", "/in", f"/n{unc_path}"],
+            timeout=30,
+        )
+        if fallback.returncode == 0:
+            total_elapsed = round(time.perf_counter() - t_total, 2)
+            msg = f"Perintah koneksi terkirim ke {unc_path} ({total_elapsed} dtk). Periksa daftar Printers & Scanners Windows."
+            emit(100, msg, msg)
+            return {"ok": True, "logs": logs}
+        msg = f"Gagal menyambung ke {unc_path} ({elapsed} dtk): {(fallback.stderr or fallback.stdout).strip()}"
+        emit(100, msg, msg)
+    except Exception as e:
+        msg = f"Gagal menjalankan fallback printui: {e}"
+        emit(100, msg, msg)
+
+    return {"ok": False, "logs": logs}
+
+
+class PrinterHostBroadcaster(QThread):
+    status_changed = Signal(str)
+
+    def __init__(
+        self,
+        shared_printers: list,
+        branch_name: str = "KANTOR-UTAMA",
+        device_name: str = "",
+        interval: int = 3,
+    ):
+        super().__init__()
+        self.shared_printers = shared_printers
+        self.branch_name = (branch_name or "KANTOR-UTAMA").strip()
+        self.device_name = (device_name or socket.gethostname()).strip()
+        self.interval = interval
+        self.queues_by_printer = {}
+        self._running = True
+
+    def update_printers(self, shared_printers: list):
+        self.shared_printers = shared_printers
+
+    def update_queues(self, queues_by_printer: dict):
+        self.queues_by_printer = dict(queues_by_printer or {})
+
+    def update_identity(self, device_name: str, branch_name: str):
+        self.device_name = (device_name or socket.gethostname()).strip()
+        self.branch_name = (branch_name or "KANTOR-UTAMA").strip()
+
+    def stop(self):
+        self._running = False
+        self.wait(2000)
+
+    def run(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        raw_hostname = socket.gethostname()
+        self.status_changed.emit("Menyiarkan printer Host di jaringan lokal...")
+
+        try:
+            while self._running:
+                if self.shared_printers:
+                    local_ip = get_local_ip()
+                    payload = json.dumps({
+                        "app": "KLS",
+                        "type": "printer_host",
+                        "hostname": self.device_name,
+                        "raw_host": raw_hostname,
+                        "branch": self.branch_name,
+                        "ip": local_ip,
+                        "printers": self.shared_printers,
+                        "queues": self.queues_by_printer,
+                        "ts": int(time.time()),
+                    }).encode("utf-8")
+
+                    for target in _get_broadcast_targets(local_ip):
+                        try:
+                            sock.sendto(payload, (target, DISCOVERY_PORT))
+                        except Exception:
+                            pass
+
+                for _ in range(self.interval * 10):
+                    if not self._running:
+                        break
+                    time.sleep(0.1)
+        finally:
+            sock.close()
+            self.status_changed.emit("Siaran printer Host berhenti.")
+
+
+class PrinterClientListener(QThread):
+    hosts_updated = Signal(list)
+
+    def __init__(self, ttl_seconds: int = 12):
+        super().__init__()
+        self.ttl_seconds = ttl_seconds
+        self._running = True
+        self._hosts = {}
+
+    def stop(self):
+        self._running = False
+        self.wait(2000)
+
+    def run(self):
+        local_hostname = socket.gethostname().lower()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(1.0)
+
+        try:
+            sock.bind(("", DISCOVERY_PORT))
+        except Exception:
+            sock.close()
+            return
+
+        last_snapshot = None
+        try:
+            while self._running:
+                try:
+                    raw, addr = sock.recvfrom(8192)
+                    data = json.loads(raw.decode("utf-8", errors="ignore"))
+                    if data.get("app") == "KLS" and data.get("type") == "printer_host":
+                        host_ip = str(data.get("ip") or addr[0])
+                        host_name = str(data.get("hostname") or addr[0])
+                        raw_host = str(data.get("raw_host") or host_name).lower()
+                        local_ip = get_local_ip()
+                        if host_ip == local_ip or (raw_host == local_hostname and addr[0] == local_ip):
+                            continue
+                        self._hosts[host_ip] = {
+                            "ip": host_ip,
+                            "hostname": host_name,
+                            "branch": str(data.get("branch") or "KANTOR-UTAMA"),
+                            "printers": data.get("printers") or [],
+                            "queues": data.get("queues") or {},
+                            "last_seen": time.time(),
+                        }
+                except socket.timeout:
+                    pass
+                except Exception:
+                    pass
+
+                now = time.time()
+                expired = [ip for ip, info in self._hosts.items() if now - info["last_seen"] > self.ttl_seconds]
+                for ip in expired:
+                    del self._hosts[ip]
+
+                snapshot = sorted(
+                    [
+                        {
+                            "ip": info["ip"],
+                            "hostname": info["hostname"],
+                            "branch": info["branch"],
+                            "printers": info["printers"],
+                            "queues": info.get("queues") or {},
+                        }
+                        for info in self._hosts.values()
+                    ],
+                    key=lambda x: x["ip"],
+                )
+                if snapshot != last_snapshot:
+                    last_snapshot = snapshot
+                    self.hosts_updated.emit(snapshot)
+        finally:
+            sock.close()
+
+
+if __name__ == "__main__":
+    print(f"Hak Akses Admin : {is_admin()}")
+    print(f"IP Lokal        : {get_local_ip()}")
+    printers = detect_physical_printers()
+    print(f"Printer Fisik   : {len(printers)} ditemukan (urut abjad)")
+    for p in printers:
+        jobs = get_print_jobs(p["name"])
+        print(
+            f"  - {p['name']} | Port: {p['port']} | Share: {p['share_name']} "
+            f"| Shared: {p['shared']} | Antrian: {len(jobs)} job"
+        )

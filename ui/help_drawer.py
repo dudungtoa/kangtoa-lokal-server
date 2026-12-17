@@ -1,92 +1,178 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 )
 from ui.styles import get_theme_qss
 
-GUIDES = {
+HELP_CONTENT = {
     "ping": {
-        "title": "Panduan Ping Monitor",
-        "fungsi": "Memantau kestabilan koneksi internet secara langsung setiap 3 detik ke server publik (1.1.1.1 dan 8.8.8.8).",
-        "syarat": "Selalu aktif di semua laptop yang menjalankan KLS tanpa konfigurasi tambahan.",
-        "langkah": (
-            "1. Hijau (< 60 ms): Jaringan lancar untuk operasional.\n"
-            "2. Kuning (60 - 150 ms): Trafik mulai padat.\n"
-            "3. Merah (> 150 ms / No Internet): Internet terputus atau router perlu di-restart."
-        )
+        "title_id": "Panduan Pemantauan Ping",
+        "title_en": "Ping Monitor Guide",
+        "body_id": (
+            "1. Angka ping menunjukkan seberapa cepat internet kantor merespons server 1.1.1.1.\n"
+            "2. Hijau (< 60 ms): koneksi lancar dan stabil.\n"
+            "3. Kuning (60 - 150 ms): agak lambat, biasanya ada unduhan besar atau sinyal Wi-Fi lemah.\n"
+            "4. Merah (> 150 ms / Terputus): cek kabel LAN atau restart router kantor."
+        ),
+        "body_en": (
+            "1. Ping shows how fast your office internet responds to 1.1.1.1.\n"
+            "2. Green (< 60 ms): fast and stable connection.\n"
+            "3. Yellow (60 - 150 ms): slightly slow, usually due to heavy downloads or weak Wi-Fi.\n"
+            "4. Red (> 150 ms / Disconnected): check your LAN cable or restart the office router."
+        ),
     },
     "speedtest": {
-        "title": "Panduan Speed Test",
-        "fungsi": "Mengukur kecepatan unduh (download), unggah (upload), dan latensi provider internet secara akurat.",
-        "syarat": "Dijalankan secara manual agar tidak menyedot bandwidth kantor saat jam sibuk.",
-        "langkah": (
-            "1. Buka tab Speed Test pada Mode Normal.\n"
-            "2. Klik tombol bulat MULAI di tengah layar.\n"
-            "3. Tunggu 15-20 detik hingga hasil kecepatan dan kesimpulan muncul."
-        )
+        "title_id": "Panduan Speed Test",
+        "title_en": "Speed Test Guide",
+        "body_id": (
+            "1. Klik tombol MULAI untuk mengukur kecepatan Unduhan (Download) dan Unggahan (Upload).\n"
+            "2. Untuk hasil akurat, hentikan sementara unduhan besar atau streaming di laptop ini.\n"
+            "3. Hasil pengujian otomatis dicatat ke riwayat lokal."
+        ),
+        "body_en": (
+            "1. Click START to measure your Download and Upload speeds.\n"
+            "2. For accurate results, pause large downloads or video streams on this laptop.\n"
+            "3. Results are automatically saved to your local history."
+        ),
     },
     "printer": {
-        "title": "Panduan Sharing Printer (Fase 2)",
-        "fungsi": "Menjadikan laptop ber-printer sebagai Host otomatis, serta memudahkan laptop Client menyambung dalam 1 klik.",
-        "syarat": "Mode Host aktif otomatis hanya jika terdeteksi printer fisik yang terpasang di laptop.",
-        "langkah": (
-            "1. Pastikan kabel printer tercolok dan menyala di laptop Host.\n"
-            "2. Buka KLS di laptop Client dalam jaringan Wi-Fi yang sama.\n"
-            "3. Klik nama Host yang muncul untuk memasang printer otomatis."
-        )
+        "title_id": "Panduan Sharing Printer (Host & Client)",
+        "title_en": "Printer Sharing Guide (Host & Client)",
+        "body_id": (
+            "MODE HOST (Laptop yang dicolok kabel USB printer):\n"
+            "1. Klik 'Jalankan sebagai Admin' jika lencana masih NON-ADMIN.\n"
+            "2. Klik 'Share' pada printer fisik yang ingin dibagikan ke kantor.\n"
+            "3. Gunakan tombol 'Stop Share' untuk menghentikan akses printer sementara jika ada kendala.\n"
+            "4. Di bagian Antrian Cetak (Print Queue), Host berperan sebagai Superadmin dan bisa "
+            "Jeda, Lanjut, Batal, atau Ulangi (Restart) dokumen dari perangkat mana pun.\n\n"
+            "MODE CLIENT (Laptop lain di Wi-Fi yang sama):\n"
+            "1. Tunggu nama Host muncul di bagian bawah, lalu klik 'Sambung' satu kali.\n"
+            "2. Untuk panduan memilih printer saat mencetak dari Browser, Word/Excel, atau aplikasi label, "
+            "klik tombol 'Panduan Cetak Client' di tab Printer."
+        ),
+        "body_en": (
+            "HOST MODE (Laptop physically connected to USB printers):\n"
+            "1. Click 'Run as Admin' if the badge still says NON-ADMIN.\n"
+            "2. Click 'Share' on each physical printer you want to share on the LAN.\n"
+            "3. Click 'Stop Share' anytime you need to temporarily disable sharing.\n"
+            "4. In Print Queue, the Host acts as Superadmin and can Pause, Resume, Cancel, or Restart any job.\n\n"
+            "CLIENT MODE (Other laptops on the same Wi-Fi):\n"
+            "1. Wait for the Host printer to appear below, then click 'Connect' once.\n"
+            "2. Click 'Client Print Guide' in the Printer tab for step-by-step printing instructions."
+        ),
+    },
+    "printer_client": {
+        "title_id": "Panduan Cetak untuk Client (Pemula)",
+        "title_en": "Client Printing Guide (Beginner)",
+        "body_id": (
+            "LANGKAH 0 (Cukup sekali di awal):\n"
+            "Di KLS tab Printer, klik tombol 'Sambung' pada printer tujuan. Tunggu sampai muncul "
+            "pesan berhasil terhubung.\n\n"
+            "1. CETAK DARI BROWSER (Chrome / Edge / Web Gudang):\n"
+            "   • Tekan tombol Ctrl + P di keyboard.\n"
+            "   • Klik kotak 'Destination / Tujuan' (jangan pilih Save as PDF).\n"
+            "   • Pilih nama printer yang ada nama Host/IP laptop kasir atau gudang.\n"
+            "   • Klik tombol 'Print / Cetak'.\n\n"
+            "2. CETAK DARI MICROSOFT WORD / EXCEL:\n"
+            "   • Tekan Ctrl + P.\n"
+            "   • Pada pilihan dropdown 'Printer', pilih printer Host yang sudah disambungkan.\n"
+            "   • Pastikan nomor halaman yang ingin dicetak sudah benar, lalu klik 'Print'.\n\n"
+            "3. CETAK DARI APLIKASI LABEL / BARCODE (misal Postek):\n"
+            "   • Buka menu Print / Cetak di aplikasi label.\n"
+            "   • Pilih printer khusus label (jangan tertukar dengan Epson kertas biasa).\n"
+            "   • Pastikan ukuran kertas/label tidak berubah, lalu klik Print.\n\n"
+            "TIPS: Jika sering mencetak ke printer yang sama, atur printer tersebut sebagai "
+            "'Default Printer' di Windows Settings > Printers & Scanners."
+        ),
+        "body_en": (
+            "STEP 0 (Only once):\n"
+            "In KLS Printer tab, click 'Connect' on the target printer and wait for the success message.\n\n"
+            "1. PRINT FROM BROWSER (Chrome / Edge):\n"
+            "   • Press Ctrl + P on your keyboard.\n"
+            "   • Click the 'Destination' dropdown (do not pick Save as PDF).\n"
+            "   • Select the shared Host printer name.\n"
+            "   • Click 'Print'.\n\n"
+            "2. PRINT FROM MICROSOFT WORD / EXCEL:\n"
+            "   • Press Ctrl + P.\n"
+            "   • Change the 'Printer' dropdown to the connected Host printer.\n"
+            "   • Verify page range, then click 'Print'.\n\n"
+            "3. PRINT FROM LABEL / BARCODE APPS:\n"
+            "   • Open Print in your label maker app.\n"
+            "   • Choose the label printer (do not mix it up with regular paper printers).\n"
+            "   • Check the label size and click Print."
+        ),
     },
     "localsend": {
-        "title": "Panduan Transfer File & Folder (Fase 2)",
-        "fungsi": "Mengirim file atau folder antar laptop KLS dan kompatibel langsung dengan aplikasi LocalSend di HP Android/iPhone.",
-        "syarat": "Perangkat berada dalam satu jaringan Wi-Fi, atau terhubung melalui Jembatan VPS untuk lintas cabang.",
-        "langkah": (
-            "1. Pilih file atau folder yang ingin dikirim.\n"
-            "2. Pilih perangkat tujuan yang terdeteksi otomatis.\n"
-            "3. Penerima mengklik Terima (atau aktifkan Quick Save)."
-        )
+        "title_id": "Panduan LocalSend (Untuk Pemula)",
+        "title_en": "LocalSend Guide (Beginner)",
+        "body_id": (
+            "1. SAMBUNGKAN KE WI-FI YANG SAMA:\n"
+            "   HP dan laptop wajib memakai Wi-Fi kantor yang sama (matikan paket data seluler bila perlu).\n\n"
+            "2. MATIKAN ENKRIPSI DI HP (Wajib untuk iPhone & Android):\n"
+            "   • Buka aplikasi LocalSend di HP Anda.\n"
+            "   • Ketuk ikon 'Pengaturan / Settings' (ikon gir) di pojok kanan bawah.\n"
+            "   • Gulir ke bagian 'Jaringan / Network', lalu cari baris 'Enkripsi / Encryption'.\n"
+            "   • Geser saklar Enkripsi ke posisi OFF (mati / warna abu-abu).\n\n"
+            "3. BIARKAN LAYAR HP TETAP MENYALA:\n"
+            "   Selama proses kirim atau terima file, jangan kunci layar HP atau pindah ke aplikasi lain.\n\n"
+            "4. CARA KIRIM & TERIMA:\n"
+            "   • Laptop ke HP: klik '+ Pilih File', lalu klik 'Kirim' pada nama HP yang muncul.\n"
+            "   • HP ke Laptop: pilih foto/file di HP, ketuk nama laptop KLS, lalu klik 'Terima File' di laptop.\n"
+            "   • Centang 'Quick Save' jika ingin file langsung masuk tanpa perlu klik konfirmasi.\n\n"
+            "5. HEMAT RAM/CPU:\n"
+            "   Gunakan tombol 'AKTIF / NONAKTIF' di kartu atas untuk mematikan LocalSend saat sedang tidak dipakai."
+        ),
+        "body_en": (
+            "1. CONNECT TO THE SAME WI-FI:\n"
+            "   Both your phone and laptop must be on the same office Wi-Fi network.\n\n"
+            "2. TURN OFF ENCRYPTION ON YOUR PHONE (Required for iPhone & Android):\n"
+            "   • Open the LocalSend app on your phone.\n"
+            "   • Tap 'Settings' (gear icon) at the bottom right.\n"
+            "   • Scroll to 'Network', then find 'Encryption'.\n"
+            "   • Toggle Encryption to OFF.\n\n"
+            "3. KEEP YOUR PHONE SCREEN ON:\n"
+            "   Do not lock your phone or switch apps while transferring files.\n\n"
+            "4. SEND & RECEIVE:\n"
+            "   • Laptop to Phone: click '+ Pick Files', then click 'Send' on your phone card.\n"
+            "   • Phone to Laptop: select files on your phone, tap your KLS laptop name, then click 'Accept'.\n"
+            "   • Check 'Quick Save' to auto-accept incoming files.\n\n"
+            "5. SAVE RESOURCES:\n"
+            "   Use the ON/OFF toggle at the top card to disable LocalSend when not in use."
+        ),
     },
     "router": {
-        "title": "Panduan Kontrol & Auto-Reboot Router (Fase 3)",
-        "fungsi": "Menjadwalkan restart router otomatis (default jam 00:00) atau restart manual/remote untuk menyegarkan jaringan.",
-        "syarat": "Terkunci secara default. Aktif hanya setelah IP, username, dan password router diisi dan diverifikasi.",
-        "langkah": (
-            "1. Masukkan IP router (misal 192.168.1.1) beserta akun login router.\n"
-            "2. Klik Tes & Simpan untuk membuka kunci fitur.\n"
-            "3. Atur jam restart otomatis atau gunakan tombol Restart Sekarang."
-        )
+        "title_id": "Kontrol Router",
+        "title_en": "Router Control",
+        "body_id": "Fitur ini akan diaktifkan pada Fase 3 setelah kredensial IP router diverifikasi.",
+        "body_en": "This feature will be enabled in Phase 3 once router IP credentials are verified.",
     },
     "gdrive": {
-        "title": "Panduan Auto-Clone Google Drive (Fase 3)",
-        "fungsi": "Mencadangkan folder penting kantor ke Google Drive secara otomatis di luar jam kerja.",
-        "syarat": "Memerlukan file kredensial OAuth / Service Account Google yang valid.",
-        "langkah": (
-            "1. Unggah file credentials.json Google Drive Anda.\n"
-            "2. Pilih folder lokal yang akan di-backup dan jam mulai upload.\n"
-            "3. KLS akan mengunggah file baru/berubah secara otomatis sesuai jadwal."
-        )
+        "title_id": "Auto-Clone Google Drive",
+        "title_en": "Google Drive Auto-Clone",
+        "body_id": "Fitur sinkronisasi folder otomatis ke Google Drive akan hadir pada Fase 3.",
+        "body_en": "Automatic Google Drive folder synchronization will arrive in Phase 3.",
     },
     "vps": {
-        "title": "Panduan Jembatan VPS & Lintas Cabang (Fase 4)",
-        "fungsi": "Menghubungkan kantor pusat dan cabang berbeda jaringan untuk remote restart router, transfer file besar (>100 MB), dan cetak jarak jauh.",
-        "syarat": "Aplikasi KLS Mode Bridge harus terinstal di VPS dan terhubung memakai Bridge Token.",
-        "langkah": (
-            "1. Jalankan KLS mode server di VPS untuk mendapatkan Bridge Token.\n"
-            "2. Masukkan alamat VPS dan token tersebut di aplikasi laptop tiap cabang.\n"
-            "3. Gunakan menu Remote Cabang untuk mengontrol jaringan cabang lain."
-        )
-    }
+        "title_id": "Jembatan VPS & Lintas Cabang",
+        "title_en": "VPS Bridge & Multi-Branch",
+        "body_id": "Fitur remote lintas cabang dan relay file besar akan hadir pada Fase 4.",
+        "body_en": "Cross-branch remote controls and large file relay will arrive in Phase 4.",
+    },
 }
 
 
 class HelpDialog(QDialog):
-    def __init__(self, topic_key: str, theme="dark", parent=None):
+    def __init__(self, topic: str, theme: str = "dark", parent=None, lang: str = "id"):
         super().__init__(parent)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(360)
+        self.setFixedWidth(410)
         self.setStyleSheet(get_theme_qss(theme))
 
-        info = GUIDES.get(topic_key, GUIDES["ping"])
+        info = HELP_CONTENT.get(topic, HELP_CONTENT["printer"])
+        is_en = str(lang).lower().startswith("en")
+        title_txt = info["title_en"] if is_en else info["title_id"]
+        body_txt = info["body_en"] if is_en else info["body_id"]
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -94,34 +180,39 @@ class HelpDialog(QDialog):
         box = QFrame()
         box.setObjectName("MainContainer")
         layout = QVBoxLayout(box)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        title = QLabel(info["title"])
-        title.setObjectName("TitleLabel")
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("IconBtn")
-        close_btn.clicked.connect(self.accept)
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(close_btn)
-        layout.addLayout(header)
+        hdr = QHBoxLayout()
+        t_lbl = QLabel(title_txt)
+        t_lbl.setObjectName("TitleLabel")
+        close_x = QPushButton("✕")
+        close_x.setObjectName("IconBtn")
+        close_x.setFixedSize(26, 26)
+        close_x.clicked.connect(self.accept)
+        hdr.addWidget(t_lbl, 1)
+        hdr.addWidget(close_x)
+        layout.addLayout(hdr)
 
-        for label_text, body_text in [
-            ("FUNGSI FITUR", info["fungsi"]),
-            ("SYARAT AKTIF", info["syarat"]),
-            ("ALUR PENGGUNAAN", info["langkah"]),
-        ]:
-            sec = QLabel(label_text)
-            sec.setObjectName("SectionTitle")
-            body = QLabel(body_text)
-            body.setObjectName("BodyText")
-            body.setWordWrap(True)
-            layout.addWidget(sec)
-            layout.addWidget(body)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setMaximumHeight(340)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        body_w = QWidget()
+        body_w.setStyleSheet("background: transparent;")
+        b_lay = QVBoxLayout(body_w)
+        b_lay.setContentsMargins(0, 0, 4, 0)
 
-        ok_btn = QPushButton("Mengerti")
+        desc = QLabel(body_txt)
+        desc.setObjectName("BodyText")
+        desc.setWordWrap(True)
+        b_lay.addWidget(desc)
+        b_lay.addStretch()
+        scroll.setWidget(body_w)
+        layout.addWidget(scroll)
+
+        ok_btn = QPushButton("Got it" if is_en else "Mengerti")
         ok_btn.setObjectName("PrimaryBtn")
         ok_btn.clicked.connect(self.accept)
         layout.addWidget(ok_btn)
@@ -130,31 +221,12 @@ class HelpDialog(QDialog):
 
 
 class OnboardingDialog(QDialog):
-    def __init__(self, theme="dark", parent=None):
+    def __init__(self, theme: str = "dark", parent=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedWidth(380)
         self.setStyleSheet(get_theme_qss(theme))
-
-        self._step = 0
-        self._pages = [
-            (
-                "Selamat Datang di KLS",
-                "KangToa Lokal Server membantu kantor Anda memantau stabilitas jaringan, "
-                "berbagi printer tanpa kendala, serta mengirim file antar perangkat dengan cepat."
-            ),
-            (
-                "Mode Minimalis, Dark & Light Mode",
-                "Gunakan tombol tema di pojok kanan atas untuk memilih tampilan gelap atau terang, "
-                "serta tombol Minimalis untuk mengubah aplikasi menjadi bilah melayang bebas geser."
-            ),
-            (
-                "Panduan Lengkap di Setiap Fitur",
-                "Klik tombol tanda tanya (?) pada setiap kartu fitur kapan saja untuk melihat "
-                "penjelasan fungsi, syarat aktif, dan langkah penggunaannya."
-            )
-        ]
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -163,44 +235,24 @@ class OnboardingDialog(QDialog):
         box.setObjectName("MainContainer")
         layout = QVBoxLayout(box)
         layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
-        self.step_badge = QLabel("LANGKAH 1 DARI 3")
-        self.step_badge.setObjectName("SectionTitle")
+        t = QLabel("Selamat Datang di KLS")
+        t.setObjectName("TitleLabel")
+        layout.addWidget(t)
 
-        self.title_lbl = QLabel()
-        self.title_lbl.setObjectName("TitleLabel")
+        b = QLabel(
+            "KangToa Lokal Server membantu sharing printer otomatis, transfer file lokal "
+            "(LocalSend), dan pemantauan jaringan kantor.\n\n"
+            "Gunakan ikon (?) di setiap tab untuk melihat panduan singkat."
+        )
+        b.setObjectName("BodyText")
+        b.setWordWrap(True)
+        layout.addWidget(b)
 
-        self.desc_lbl = QLabel()
-        self.desc_lbl.setObjectName("BodyText")
-        self.desc_lbl.setWordWrap(True)
-
-        btn_row = QHBoxLayout()
-        self.next_btn = QPushButton("Lanjut")
-        self.next_btn.setObjectName("PrimaryBtn")
-        self.next_btn.clicked.connect(self._next_step)
-        btn_row.addStretch()
-        btn_row.addWidget(self.next_btn)
-
-        layout.addWidget(self.step_badge)
-        layout.addWidget(self.title_lbl)
-        layout.addWidget(self.desc_lbl)
-        layout.addSpacing(6)
-        layout.addLayout(btn_row)
+        btn = QPushButton("Mulai Menggunakan KLS")
+        btn.setObjectName("PrimaryBtn")
+        btn.clicked.connect(self.accept)
+        layout.addWidget(btn)
 
         root.addWidget(box)
-        self._render()
-
-    def _render(self):
-        title, desc = self._pages[self._step]
-        self.step_badge.setText(f"LANGKAH {self._step + 1} DARI {len(self._pages)}")
-        self.title_lbl.setText(title)
-        self.desc_lbl.setText(desc)
-        self.next_btn.setText("Mulai Gunakan KLS" if self._step == len(self._pages) - 1 else "Lanjut")
-
-    def _next_step(self):
-        if self._step < len(self._pages) - 1:
-            self._step += 1
-            self._render()
-        else:
-            self.accept()

@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 from PySide6.QtCore import Qt, QRectF, QTimer
@@ -11,10 +12,14 @@ from ui.help_drawer import OnboardingDialog
 from ui.main_window import MainWindow
 from ui.pill_window import PillWindow
 
+APP_DISPLAY_NAME = "KLS - KangToa Lokal Server"
+APP_USER_MODEL_ID = "KangToa.KLS.LokalServer.v02"
 
-def get_app_icon() -> QIcon:
-    logo_path = os.path.join("assets", "logo-kangtoa.png")
-    pix = QPixmap(64, 64)
+
+def _build_logo_pixmap(size: int) -> QPixmap:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    logo_path = os.path.join(base_dir, "assets", "logo-kangtoa.png")
+    pix = QPixmap(size, size)
     pix.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.Antialiasing)
@@ -22,23 +27,44 @@ def get_app_icon() -> QIcon:
 
     if os.path.exists(logo_path):
         path = QPainterPath()
-        path.addEllipse(QRectF(0, 0, 64, 64))
+        path.addEllipse(QRectF(0, 0, size, size))
         painter.setClipPath(path)
-        src = QPixmap(logo_path).scaled(64, 64, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        src = QPixmap(logo_path).scaled(
+            size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+        )
         painter.drawPixmap(0, 0, src)
     else:
         painter.setBrush(QColor("#2AABEE"))
         painter.setPen(QColor("#FFFFFF"))
-        painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
+        painter.drawRoundedRect(
+            QRectF(size * 0.06, size * 0.06, size * 0.88, size * 0.88),
+            size * 0.22,
+            size * 0.22,
+        )
         painter.drawText(pix.rect(), Qt.AlignCenter, "KLS")
 
     painter.end()
-    return QIcon(pix)
+    return pix
+
+
+def get_app_icon() -> QIcon:
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(_build_logo_pixmap(sz))
+    return icon
 
 
 def run_gui():
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName(APP_DISPLAY_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
     app_icon = get_app_icon()
     app.setWindowIcon(app_icon)
 
@@ -46,73 +72,117 @@ def run_gui():
     version_info = load_version_info()
     current_theme = config.get("theme", "dark")
 
-    main_win = MainWindow(version_info, theme=current_theme, initial_pos=config.get("main_pos"))
+    main_win = MainWindow(
+        version_info,
+        config=config,
+        theme=current_theme,
+        initial_pos=config.get("main_pos"),
+    )
+    main_win.setWindowTitle(APP_DISPLAY_NAME)
+    main_win.setWindowIcon(app_icon)
+
     pill_win = PillWindow(theme=current_theme, initial_pos=config.get("pill_pos"))
+    pill_win.setWindowTitle(APP_DISPLAY_NAME)
+    pill_win.setWindowIcon(app_icon)
+
+    def update_config_values(updates: dict):
+        cfg = load_config()
+        cfg.update(updates)
+        save_config(cfg)
 
     def on_theme_changed(new_theme: str):
         pill_win.apply_theme(new_theme)
-        cfg = load_config()
-        cfg["theme"] = new_theme
-        save_config(cfg)
+        update_config_values({"theme": new_theme})
 
     main_win.theme_changed.connect(on_theme_changed)
+    main_win.config_update_requested.connect(update_config_values)
+    main_win.position_changed.connect(lambda pos: update_config_values({"main_pos": pos}))
+    pill_win.position_changed.connect(lambda pos: update_config_values({"pill_pos": pos}))
 
-    def save_main_pos(pos):
-        cfg = load_config()
-        cfg["main_pos"] = pos
-        save_config(cfg)
-
-    def save_pill_pos(pos):
-        cfg = load_config()
-        cfg["pill_pos"] = pos
-        save_config(cfg)
-
-    main_win.position_changed.connect(save_main_pos)
-    pill_win.position_changed.connect(save_pill_pos)
+    main_win.printer_status_changed.connect(pill_win.update_printer_status)
+    main_win.localsend_status_changed.connect(pill_win.update_localsend_status)
 
     def to_pill_mode():
         main_win.hide()
         pill_win.show()
 
-    def to_normal_mode():
+    def to_normal_mode(tab_index: int = None):
         pill_win.hide()
+        if tab_index is not None:
+            main_win.switch_tab(tab_index)
         main_win.show()
         main_win.raise_()
         main_win.activateWindow()
 
     main_win.minimize_pill_requested.connect(to_pill_mode)
-    pill_win.expand_requested.connect(to_normal_mode)
+    pill_win.expand_requested.connect(lambda: to_normal_mode(None))
+    pill_win.open_tab_requested.connect(to_normal_mode)
 
     tray = QSystemTrayIcon(app_icon, app)
     tray_menu = QMenu()
 
     act_normal = QAction("Buka Mode Normal", app)
-    act_normal.triggered.connect(to_normal_mode)
+    act_normal.triggered.connect(lambda: to_normal_mode(None))
+
+    act_printer = QAction("Sharing Printer", app)
+    act_printer.triggered.connect(lambda: to_normal_mode(2))
+
+    act_localsend = QAction("Transfer File (LocalSend)", app)
+    act_localsend.triggered.connect(lambda: to_normal_mode(3))
 
     act_pill = QAction("Buka Mode Minimalis (Pill)", app)
     act_pill.triggered.connect(to_pill_mode)
 
     ping_worker = PingWorker(
         target=config.get("ping_target", "1.1.1.1"),
-        interval=config.get("ping_interval_sec", 3)
+        interval=config.get("ping_interval_sec", 3),
     )
 
-    def quit_app():
+    def cleanup_all():
         ping_worker.stop()
+        main_win.stop_background_services()
+
+    def quit_app():
+        cleanup_all()
         tray.hide()
         app.quit()
+
+    def relaunch_as_admin():
+        if os.name != "nt":
+            return
+        script = os.path.abspath(sys.argv[0])
+        work_dir = os.path.dirname(script) or os.getcwd()
+        py_exec = sys.executable
+        if py_exec.lower().endswith("python.exe"):
+            pyw = os.path.join(os.path.dirname(py_exec), "pythonw.exe")
+            if os.path.exists(pyw):
+                py_exec = pyw
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", py_exec, f'"{script}"', work_dir, 1
+        )
+        if ret > 32:
+            quit_app()
+        else:
+            main_win.append_log("Permintaan akses Administrator dibatalkan.")
+
+    main_win.relaunch_admin_requested.connect(relaunch_as_admin)
+    app.aboutToQuit.connect(cleanup_all)
 
     act_quit = QAction("Keluar dari KLS", app)
     act_quit.triggered.connect(quit_app)
 
     tray_menu.addAction(act_normal)
+    tray_menu.addAction(act_printer)
+    tray_menu.addAction(act_localsend)
     tray_menu.addAction(act_pill)
     tray_menu.addSeparator()
     tray_menu.addAction(act_quit)
 
     tray.setContextMenu(tray_menu)
-    tray.setToolTip("KLS - KangToa Lokal Server")
-    tray.activated.connect(lambda reason: to_normal_mode() if reason == QSystemTrayIcon.DoubleClick else None)
+    tray.setToolTip(APP_DISPLAY_NAME)
+    tray.activated.connect(
+        lambda reason: to_normal_mode(None) if reason == QSystemTrayIcon.DoubleClick else None
+    )
     tray.show()
 
     main_win.minimize_tray_requested.connect(main_win.hide)
@@ -123,12 +193,11 @@ def run_gui():
     ping_worker.start()
 
     main_win.show()
+    main_win.start_phase2_services()
 
     if config.get("first_run", True):
         OnboardingDialog(theme=current_theme, parent=main_win).exec()
-        cfg = load_config()
-        cfg["first_run"] = False
-        save_config(cfg)
+        update_config_values({"first_run": False})
 
     updater = UpdateChecker(version_info)
     updater.update_available.connect(main_win.prompt_update)

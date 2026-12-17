@@ -1,0 +1,1320 @@
+import os
+import socket
+from PySide6.QtCore import QTimer, QUrl, Qt, QThread, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget
+)
+from core.i18n import tr
+from core.localsend_sync import (
+    DEFAULT_SAVE_DIR,
+    LOCALSEND_PORT,
+    LocalSendService,
+    ensure_localsend_firewall,
+    get_local_ip as ls_get_local_ip,
+)
+from core.printer_manager import (
+    PrinterClientListener,
+    PrinterHostBroadcaster,
+    connect_shared_printer,
+    control_print_job,
+    detect_physical_printers,
+    disable_host_sharing,
+    enable_host_sharing,
+    get_local_ip,
+    get_print_jobs,
+    is_admin,
+    is_windows,
+)
+from ui.help_drawer import HelpDialog
+from ui.styles import get_theme_qss
+
+
+def format_bytes(size: int) -> str:
+    val = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.0f} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{size} B"
+
+
+def _clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.deleteLater()
+
+
+def _badge_style(color: str, theme: str) -> str:
+    bg = "#F8FAFC" if theme == "light" else "#0E1621"
+    return (
+        f"background-color: {bg}; color: {color}; border: 1px solid {color}; "
+        "border-radius: 7px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+    )
+
+
+def _progress_style(theme: str, chunk_color: str = "#2AABEE") -> str:
+    track = "#E2E8F0" if theme == "light" else "#0E1621"
+    border = "#CBD5E1" if theme == "light" else "#243447"
+    text = "#0F172A" if theme == "light" else "#F1F5F9"
+    return (
+        f"QProgressBar {{ background-color: {track}; border: 1px solid {border}; "
+        f"border-radius: 7px; height: 16px; text-align: center; font-size: 10px; "
+        f"font-weight: 700; color: {text}; }}"
+        f"QProgressBar::chunk {{ background-color: {chunk_color}; border-radius: 6px; }}"
+    )
+
+
+def _progress_color(state: str) -> str:
+    if state == "ok":
+        return "#16A34A"
+    if state == "error":
+        return "#DC2626"
+    return "#2AABEE"
+
+
+class DetectPrintersWorker(QThread):
+    done = Signal(list)
+
+    def run(self):
+        self.done.emit(detect_physical_printers())
+
+
+class SharePrinterWorker(QThread):
+    progress = Signal(int, str, str)
+    done = Signal(dict)
+
+    def __init__(self, printer_name: str, share_name: str):
+        super().__init__()
+        self.printer_name = printer_name
+        self.share_name = share_name
+
+    def run(self):
+        res = enable_host_sharing(
+            self.printer_name,
+            self.share_name,
+            progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        )
+        self.done.emit(res)
+
+
+class DisableShareWorker(QThread):
+    progress = Signal(int, str, str)
+    done = Signal(dict)
+
+    def __init__(self, printer_name: str):
+        super().__init__()
+        self.printer_name = printer_name
+
+    def run(self):
+        res = disable_host_sharing(
+            self.printer_name,
+            progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        )
+        self.done.emit(res)
+
+
+class ConnectPrinterWorker(QThread):
+    progress = Signal(int, str, str)
+    done = Signal(dict)
+
+    def __init__(self, host_ip: str, share_name: str):
+        super().__init__()
+        self.host_ip = host_ip
+        self.share_name = share_name
+
+    def run(self):
+        res = connect_shared_printer(
+            self.host_ip,
+            self.share_name,
+            progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        )
+        self.done.emit(res)
+
+
+class QueuePollWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, printer_names: list):
+        super().__init__()
+        self.printer_names = list(printer_names)
+
+    def run(self):
+        queues = {}
+        for name in self.printer_names:
+            queues[name] = get_print_jobs(name)
+        self.done.emit(queues)
+
+
+class JobControlWorker(QThread):
+    done = Signal(bool, str)
+
+    def __init__(self, printer_name: str, job_id: int, action: str):
+        super().__init__()
+        self.printer_name = printer_name
+        self.job_id = job_id
+        self.action = action
+
+    def run(self):
+        ok, msg = control_print_job(self.printer_name, self.job_id, self.action)
+        self.done.emit(ok, msg)
+
+
+class FirewallWorker(QThread):
+    done = Signal(bool, str)
+
+    def run(self):
+        ok, msg = ensure_localsend_firewall(LOCALSEND_PORT)
+        self.done.emit(ok, msg)
+
+
+class IncomingTransferDialog(QDialog):
+    def __init__(self, request_info: dict, theme: str = "dark", parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedWidth(365)
+        self.setStyleSheet(get_theme_qss(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        box = QFrame()
+        box.setObjectName("MainContainer")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        title = QLabel("File Masuk (LocalSend)")
+        title.setObjectName("TitleLabel")
+        layout.addWidget(title)
+
+        sender = request_info.get("sender_alias", "Perangkat")
+        sender_ip = request_info.get("sender_ip", "-")
+        count = request_info.get("file_count", 0)
+        total = format_bytes(int(request_info.get("total_size", 0) or 0))
+        info = QLabel(f"Dari: {sender} ({sender_ip})\nJumlah: {count} file ({total})")
+        info.setObjectName("InfoText")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        files = request_info.get("files") or []
+        preview = "\n".join(f"• {name}" for name in files[:5])
+        if len(files) > 5:
+            preview += f"\n• ... dan {len(files) - 5} file lainnya"
+        if preview:
+            list_lbl = QLabel(preview)
+            list_lbl.setObjectName("BodyText")
+            list_lbl.setWordWrap(True)
+            layout.addWidget(list_lbl)
+
+        btn_row = QHBoxLayout()
+        reject_btn = QPushButton("Tolak")
+        reject_btn.setObjectName("IconBtn")
+        reject_btn.clicked.connect(self.reject)
+
+        accept_btn = QPushButton("Terima File")
+        accept_btn.setObjectName("PrimaryBtn")
+        accept_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(reject_btn)
+        btn_row.addWidget(accept_btn, 1)
+        layout.addLayout(btn_row)
+        root.addWidget(box)
+
+        self._timeout_timer = QTimer(self)
+        self._timeout_timer.setSingleShot(True)
+        self._timeout_timer.timeout.connect(self.reject)
+        self._timeout_timer.start(58000)
+
+
+class PrinterPage(QWidget):
+    log_emitted = Signal(str)
+    status_changed = Signal(bool, str)
+    relaunch_admin_requested = Signal()
+
+    def __init__(
+        self,
+        branch_name: str = "KANTOR-UTAMA",
+        device_name: str = "",
+        theme: str = "dark",
+        lang: str = "id",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._theme = theme
+        self._lang = lang
+        self._branch_name = (branch_name or "KANTOR-UTAMA").strip()
+        self._device_name = (device_name or socket.gethostname()).strip()
+        self._local_printers = []
+        self._remote_hosts = []
+        self._local_queues = {}
+        self._broadcaster = None
+        self._listener = None
+        self._detect_worker = None
+        self._share_worker = None
+        self._disable_worker = None
+        self._connect_worker = None
+        self._queue_worker = None
+        self._job_worker = None
+        self._busy = False
+        self._busy_target = None
+        self._progress_state = "idle"
+        self._build_ui()
+
+        self._queue_timer = QTimer(self)
+        self._queue_timer.timeout.connect(self._poll_queues)
+        self._queue_timer.start(4000)
+
+    def _identity_text(self) -> str:
+        return f"Nama: {self._device_name} • Cabang: {self._branch_name} • IP: {get_local_ip()}"
+
+    def update_identity(self, device_name: str, branch_name: str):
+        self._device_name = (device_name or socket.gethostname()).strip()
+        self._branch_name = (branch_name or "KANTOR-UTAMA").strip()
+        self.ip_lbl.setText(self._identity_text())
+        if self._broadcaster and self._broadcaster.isRunning():
+            self._broadcaster.update_identity(self._device_name, self._branch_name)
+
+    def apply_language(self, lang: str):
+        self._lang = lang
+        self.section_lbl.setText(tr("printer_section", lang))
+        self.host_title_lbl.setText(tr("printer_host_list", lang))
+        self.client_title_lbl.setText(tr("printer_client_list", lang))
+        self.queue_title_lbl.setText(tr("printer_queue_title", lang))
+        self.scan_btn.setText(tr("printer_scan", lang))
+        self.guide_client_btn.setText(tr("printer_guide_client", lang))
+        self._render_host_cards()
+        self._render_client_cards()
+        self._render_queue_cards()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.section_lbl = QLabel(tr("printer_section", self._lang))
+        self.section_lbl.setObjectName("SectionTitle")
+        help_btn = QPushButton("?")
+        help_btn.setObjectName("HelpBtn")
+        help_btn.clicked.connect(
+            lambda: HelpDialog("printer", self._theme, self, lang=self._lang).exec()
+        )
+        top.addWidget(self.section_lbl)
+        top.addStretch()
+        top.addWidget(help_btn)
+        layout.addLayout(top)
+
+        status_card = QFrame()
+        status_card.setObjectName("Card")
+        s_lay = QVBoxLayout(status_card)
+        s_lay.setContentsMargins(12, 10, 12, 10)
+        s_lay.setSpacing(6)
+
+        row_top = QHBoxLayout()
+        self.role_lbl = QLabel("Memindai printer fisik...")
+        self.role_lbl.setObjectName("CardTitle")
+        self.admin_badge = QLabel("ADMIN" if is_admin() else "NON-ADMIN")
+        self.admin_badge.setStyleSheet(
+            _badge_style("#16A34A" if is_admin() else "#D97706", self._theme)
+        )
+        row_top.addWidget(self.role_lbl, 1)
+        row_top.addWidget(self.admin_badge)
+        s_lay.addLayout(row_top)
+
+        self.ip_lbl = QLabel(self._identity_text())
+        self.ip_lbl.setObjectName("SubtitleLabel")
+        self.ip_lbl.setWordWrap(True)
+        s_lay.addWidget(self.ip_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.scan_btn = QPushButton(tr("printer_scan", self._lang))
+        self.scan_btn.setObjectName("IconBtn")
+        self.scan_btn.clicked.connect(self.refresh_printers)
+        btn_row.addWidget(self.scan_btn)
+
+        self.guide_client_btn = QPushButton(tr("printer_guide_client", self._lang))
+        self.guide_client_btn.setObjectName("IconBtn")
+        self.guide_client_btn.clicked.connect(
+            lambda: HelpDialog("printer_client", self._theme, self, lang=self._lang).exec()
+        )
+        btn_row.addWidget(self.guide_client_btn)
+
+        if is_windows() and not is_admin():
+            self.admin_btn = QPushButton("Admin")
+            self.admin_btn.setObjectName("PrimaryBtn")
+            self.admin_btn.setToolTip("Jalankan sebagai Administrator")
+            self.admin_btn.clicked.connect(self.relaunch_admin_requested.emit)
+            btn_row.addWidget(self.admin_btn)
+        else:
+            btn_row.addStretch()
+        s_lay.addLayout(btn_row)
+
+        self.action_status = QLabel("Siap mengelola printer fisik dan antrian cetak.")
+        self.action_status.setObjectName("InfoText")
+        self.action_status.setWordWrap(True)
+        s_lay.addWidget(self.action_status)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setStyleSheet(_progress_style(self._theme))
+        self.progress_bar.hide()
+        s_lay.addWidget(self.progress_bar)
+
+        layout.addWidget(status_card)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.viewport().setObjectName("ScrollViewport")
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QWidget#ScrollViewport { background: transparent; }"
+        )
+
+        body = QWidget()
+        body.setObjectName("ScrollBody")
+        body.setStyleSheet("QWidget#ScrollBody { background: transparent; }")
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(0, 0, 4, 0)
+        b_lay.setSpacing(8)
+
+        self.host_title_lbl = QLabel(tr("printer_host_list", self._lang))
+        self.host_title_lbl.setObjectName("SectionTitle")
+        b_lay.addWidget(self.host_title_lbl)
+
+        self.host_list_layout = QVBoxLayout()
+        self.host_list_layout.setSpacing(6)
+        b_lay.addLayout(self.host_list_layout)
+
+        self.queue_title_lbl = QLabel(tr("printer_queue_title", self._lang))
+        self.queue_title_lbl.setObjectName("SectionTitle")
+        b_lay.addWidget(self.queue_title_lbl)
+
+        self.queue_list_layout = QVBoxLayout()
+        self.queue_list_layout.setSpacing(6)
+        b_lay.addLayout(self.queue_list_layout)
+
+        self.client_title_lbl = QLabel(tr("printer_client_list", self._lang))
+        self.client_title_lbl.setObjectName("SectionTitle")
+        b_lay.addWidget(self.client_title_lbl)
+
+        self.client_list_layout = QVBoxLayout()
+        self.client_list_layout.setSpacing(6)
+        b_lay.addLayout(self.client_list_layout)
+
+        b_lay.addStretch()
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+
+    def apply_theme(self, theme: str):
+        self._theme = theme
+        self.admin_badge.setStyleSheet(
+            _badge_style("#16A34A" if is_admin() else "#D97706", self._theme)
+        )
+        self.progress_bar.setStyleSheet(
+            _progress_style(self._theme, _progress_color(self._progress_state))
+        )
+        self._render_host_cards()
+        self._render_queue_cards()
+        self._render_client_cards()
+
+    def start_services(self):
+        if self._listener is None or not self._listener.isRunning():
+            self._listener = PrinterClientListener()
+            self._listener.hosts_updated.connect(self._on_hosts_updated)
+            self._listener.start()
+        self.refresh_printers()
+
+    def stop_services(self):
+        self._queue_timer.stop()
+        if self._broadcaster and self._broadcaster.isRunning():
+            self._broadcaster.stop()
+        if self._listener and self._listener.isRunning():
+            self._listener.stop()
+        for w in (
+            self._detect_worker,
+            self._share_worker,
+            self._disable_worker,
+            self._connect_worker,
+            self._queue_worker,
+            self._job_worker,
+        ):
+            if w and w.isRunning():
+                w.wait(1500)
+
+    def refresh_printers(self):
+        if self._busy or (self._detect_worker and self._detect_worker.isRunning()):
+            return
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("Memindai...")
+        self.ip_lbl.setText(self._identity_text())
+        self._detect_worker = DetectPrintersWorker()
+        self._detect_worker.done.connect(self._on_printers_detected)
+        self._detect_worker.start()
+
+    def _on_printers_detected(self, printers: list):
+        self._local_printers = printers
+        self.scan_btn.setEnabled(not self._busy)
+        self.scan_btn.setText(tr("printer_scan", self._lang))
+
+        shared = [p for p in printers if p.get("shared")]
+        if printers:
+            self.role_lbl.setText(f"Mode Host • {len(printers)} printer fisik")
+        else:
+            self.role_lbl.setText("Mode Client • Tidak ada printer USB/fisik")
+
+        if shared:
+            if self._broadcaster and self._broadcaster.isRunning():
+                self._broadcaster.update_printers(shared)
+                self._broadcaster.update_identity(self._device_name, self._branch_name)
+                self._broadcaster.update_queues(self._local_queues)
+            else:
+                self._broadcaster = PrinterHostBroadcaster(
+                    shared,
+                    branch_name=self._branch_name,
+                    device_name=self._device_name,
+                )
+                self._broadcaster.status_changed.connect(self.log_emitted.emit)
+                self._broadcaster.start()
+        elif self._broadcaster and self._broadcaster.isRunning():
+            self._broadcaster.update_printers([])
+
+        self._render_host_cards()
+        self._render_client_cards()
+        self._poll_queues()
+        self._emit_pill_status()
+
+    def _poll_queues(self):
+        if not self._local_printers:
+            self._render_queue_cards()
+            return
+        if self._queue_worker and self._queue_worker.isRunning():
+            return
+        names = [p["name"] for p in self._local_printers]
+        self._queue_worker = QueuePollWorker(names)
+        self._queue_worker.done.connect(self._on_queues_polled)
+        self._queue_worker.start()
+
+    def _on_queues_polled(self, queues: dict):
+        self._local_queues = queues or {}
+        if self._broadcaster and self._broadcaster.isRunning():
+            self._broadcaster.update_queues(self._local_queues)
+        self._render_queue_cards()
+
+    def _on_hosts_updated(self, hosts: list):
+        self._remote_hosts = hosts
+        self._render_client_cards()
+        self._render_queue_cards()
+        self._emit_pill_status()
+
+    def _emit_pill_status(self):
+        shared_count = sum(1 for p in self._local_printers if p.get("shared"))
+        host_count = len(self._remote_hosts)
+        if shared_count > 0:
+            self.status_changed.emit(True, f"Printer Host aktif ({shared_count} dibagikan)")
+        elif host_count > 0:
+            self.status_changed.emit(True, f"{host_count} Host Printer tersedia di jaringan")
+        else:
+            self.status_changed.emit(False, "Printer: Siap (belum ada share aktif)")
+
+    def _render_host_cards(self):
+        _clear_layout(self.host_list_layout)
+        if not self._local_printers:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            msg = QLabel("Tidak ada printer fisik terpasang. Laptop otomatis bertindak sebagai Client.")
+            msg.setObjectName("CardDesc")
+            msg.setWordWrap(True)
+            lay.addWidget(msg)
+            self.host_list_layout.addWidget(card)
+            return
+
+        for p in self._local_printers:
+            card = QFrame()
+            card.setObjectName("Card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(12, 9, 10, 9)
+            row.setSpacing(6)
+
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            t = QLabel(p["name"])
+            t.setObjectName("CardTitle")
+            t.setWordWrap(True)
+            d = QLabel(f"Port: {p['port']} • Share: {p['share_name']}")
+            d.setObjectName("CardDesc")
+            d.setWordWrap(True)
+            info.addWidget(t)
+            info.addWidget(d)
+
+            is_shared = bool(p.get("shared"))
+            badge = QLabel("SHARED" if is_shared else "LOKAL")
+            badge.setStyleSheet(_badge_style("#16A34A" if is_shared else "#64748B", self._theme))
+
+            row.addLayout(info, 1)
+            row.addWidget(badge)
+
+            is_current = self._busy and self._busy_target == ("host", p["name"])
+            if is_shared:
+                upd_btn = QPushButton("Memproses..." if is_current else tr("printer_update", self._lang))
+                upd_btn.setObjectName("IconBtn")
+                upd_btn.setEnabled(not self._busy)
+                upd_btn.clicked.connect(lambda _=False, item=p: self._enable_share(item))
+
+                stop_btn = QPushButton(tr("printer_stop_share", self._lang))
+                stop_btn.setObjectName("IconBtn")
+                stop_btn.setStyleSheet("color: #DC2626; font-weight: 700;")
+                stop_btn.setEnabled(not self._busy)
+                stop_btn.clicked.connect(lambda _=False, item=p: self._disable_share(item))
+
+                row.addWidget(upd_btn)
+                row.addWidget(stop_btn)
+            else:
+                share_btn = QPushButton("Memproses..." if is_current else tr("printer_share", self._lang))
+                share_btn.setObjectName("PrimaryBtn")
+                share_btn.setEnabled(not self._busy)
+                share_btn.clicked.connect(lambda _=False, item=p: self._enable_share(item))
+                row.addWidget(share_btn)
+
+            self.host_list_layout.addWidget(card)
+
+    def _render_queue_cards(self):
+        _clear_layout(self.queue_list_layout)
+        all_jobs = []
+
+        for printer_name, jobs in self._local_queues.items():
+            for j in jobs:
+                all_jobs.append((True, printer_name, j))
+
+        for host in self._remote_hosts:
+            for printer_name, jobs in (host.get("queues") or {}).items():
+                for j in jobs:
+                    all_jobs.append((False, f"{printer_name} ({host['hostname']})", j))
+
+        if not all_jobs:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 9, 12, 9)
+            msg = QLabel("Tidak ada dokumen dalam antrian cetak saat ini.")
+            msg.setObjectName("CardDesc")
+            lay.addWidget(msg)
+            self.queue_list_layout.addWidget(card)
+            return
+
+        for is_host_job, p_label, j in all_jobs:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 8, 12, 8)
+            lay.setSpacing(4)
+
+            top = QHBoxLayout()
+            doc_lbl = QLabel(f"#{j.get('id')} {j.get('document', 'Dokumen')}")
+            doc_lbl.setObjectName("CardTitle")
+            doc_lbl.setWordWrap(True)
+            st_lbl = QLabel(str(j.get("status", "Spooling")))
+            st_lbl.setStyleSheet(_badge_style("#0284C7", self._theme))
+            top.addWidget(doc_lbl, 1)
+            top.addWidget(st_lbl)
+            lay.addLayout(top)
+
+            total = int(j.get("total_pages") or 0)
+            printed = int(j.get("pages_printed") or 0)
+            page_txt = f"Halaman {printed}/{total}" if total > 0 else "Progres halaman tidak dilaporkan driver"
+            meta = QLabel(f"Printer: {p_label} • Dari: {j.get('origin', '-')} • {page_txt}")
+            meta.setObjectName("CardDesc")
+            meta.setWordWrap(True)
+            lay.addWidget(meta)
+
+            bar = QProgressBar()
+            if total > 0:
+                pct = int(min(100, (printed / total) * 100))
+                bar.setRange(0, 100)
+                bar.setValue(pct)
+                bar.setFormat(f"{pct}% ({printed}/{total})")
+            else:
+                bar.setRange(0, 0)
+                bar.setFormat(str(j.get("status", "Mencetak...")))
+            bar.setStyleSheet(_progress_style(self._theme))
+            lay.addWidget(bar)
+
+            if is_host_job:
+                ctrl_row = QHBoxLayout()
+                ctrl_row.setSpacing(4)
+                p_name = j.get("printer_name", p_label)
+                jid = int(j.get("id") or 0)
+
+                for action, key_lbl, color in (
+                    ("pause", "job_pause", "#D97706"),
+                    ("resume", "job_resume", "#16A34A"),
+                    ("restart", "job_restart", "#0284C7"),
+                    ("cancel", "job_cancel", "#DC2626"),
+                ):
+                    b = QPushButton(tr(key_lbl, self._lang))
+                    b.setObjectName("IconBtn")
+                    b.setStyleSheet(f"color: {color}; font-weight: 700; padding: 3px 8px;")
+                    b.clicked.connect(
+                        lambda _=False, pn=p_name, idx=jid, act=action: self._control_job(pn, idx, act)
+                    )
+                    ctrl_row.addWidget(b)
+                ctrl_row.addStretch()
+                lay.addLayout(ctrl_row)
+
+            self.queue_list_layout.addWidget(card)
+
+    def _control_job(self, printer_name: str, job_id: int, action: str):
+        if action in ("cancel", "restart"):
+            ans = QMessageBox.question(
+                self,
+                "Konfirmasi Antrian Cetak",
+                f"Yakin ingin menjalankan '{action}' pada job #{job_id} ({printer_name})?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._job_worker = JobControlWorker(printer_name, job_id, action)
+        self._job_worker.done.connect(self._on_job_control_done)
+        self._job_worker.start()
+
+    def _on_job_control_done(self, ok: bool, msg: str):
+        self.action_status.setText(msg)
+        self.log_emitted.emit(msg)
+        self._poll_queues()
+
+    def _render_client_cards(self):
+        _clear_layout(self.client_list_layout)
+        if not self._remote_hosts:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            msg = QLabel("Belum ada Host Printer KLS lain terdeteksi di jaringan lokal.")
+            msg.setObjectName("CardDesc")
+            msg.setWordWrap(True)
+            lay.addWidget(msg)
+            self.client_list_layout.addWidget(card)
+            return
+
+        for host in self._remote_hosts:
+            for p in host.get("printers") or []:
+                card = QFrame()
+                card.setObjectName("Card")
+                row = QHBoxLayout(card)
+                row.setContentsMargins(12, 9, 10, 9)
+                row.setSpacing(8)
+
+                info = QVBoxLayout()
+                info.setSpacing(2)
+                t = QLabel(p.get("name", p.get("share_name", "Printer")))
+                t.setObjectName("CardTitle")
+                t.setWordWrap(True)
+                d = QLabel(f"Host: {host['hostname']} ({host['ip']}) • {host['branch']}")
+                d.setObjectName("CardDesc")
+                d.setWordWrap(True)
+                info.addWidget(t)
+                info.addWidget(d)
+
+                target_key = f"{host['ip']}|{p['share_name']}"
+                is_current = self._busy and self._busy_target == ("client", target_key)
+                btn = QPushButton("Menyambung..." if is_current else tr("printer_connect", self._lang))
+                btn.setObjectName("PrimaryBtn")
+                btn.setEnabled(not self._busy)
+                btn.clicked.connect(
+                    lambda _=False, ip=host["ip"], sn=p["share_name"]: self._connect_host(ip, sn)
+                )
+
+                row.addLayout(info, 1)
+                row.addWidget(btn)
+                self.client_list_layout.addWidget(card)
+
+    def _on_worker_progress(self, pct: int, stage: str, log_line: str):
+        pct_clamped = max(0, min(100, int(pct)))
+        self.progress_bar.setValue(pct_clamped)
+        self.action_status.setText(f"[{pct_clamped}%] {stage}")
+        if log_line:
+            self.log_emitted.emit(log_line)
+
+    def _enable_share(self, printer: dict):
+        if not is_admin() and is_windows():
+            msg = "Butuh izin Administrator untuk mengaktifkan Sharing Printer."
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            return
+
+        self._busy = True
+        self._busy_target = ("host", printer["name"])
+        self._progress_state = "running"
+        self.scan_btn.setEnabled(False)
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
+        self.progress_bar.setValue(5)
+        self.progress_bar.show()
+        self._render_host_cards()
+        self._render_client_cards()
+        self.action_status.setText(f"[5%] Mengonfigurasi share untuk {printer['name']}...")
+        self.log_emitted.emit(f"Memulai konfigurasi Host Printer: {printer['name']}")
+
+        self._share_worker = SharePrinterWorker(printer["name"], printer["share_name"])
+        self._share_worker.progress.connect(self._on_worker_progress)
+        self._share_worker.done.connect(self._on_share_done)
+        self._share_worker.start()
+
+    def _disable_share(self, printer: dict):
+        if not is_admin() and is_windows():
+            msg = "Butuh izin Administrator untuk menghentikan Sharing Printer."
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            return
+
+        active_jobs = self._local_queues.get(printer["name"]) or []
+        if active_jobs:
+            ans = QMessageBox.warning(
+                self,
+                "Antrian Masih Aktif",
+                f"Masih ada {len(active_jobs)} dokumen di antrian {printer['name']}. Tetap hentikan sharing?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        self._busy = True
+        self._busy_target = ("host", printer["name"])
+        self._progress_state = "running"
+        self.scan_btn.setEnabled(False)
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
+        self.progress_bar.setValue(30)
+        self.progress_bar.show()
+        self._render_host_cards()
+
+        self._disable_worker = DisableShareWorker(printer["name"])
+        self._disable_worker.progress.connect(self._on_worker_progress)
+        self._disable_worker.done.connect(self._on_share_done)
+        self._disable_worker.start()
+
+    def _on_share_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        if result.get("ok"):
+            self._progress_state = "ok"
+            self.progress_bar.setValue(100)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
+            last = (result.get("logs") or ["Operasi sharing selesai."])[-1]
+            self.action_status.setText(f"[100%] {last}")
+        else:
+            self._progress_state = "error"
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
+            last = (result.get("logs") or ["Operasi sharing gagal."])[-1]
+            self.action_status.setText(last)
+            if not result.get("logs"):
+                self.log_emitted.emit(last)
+        self.scan_btn.setEnabled(True)
+        self.refresh_printers()
+
+    def _connect_host(self, host_ip: str, share_name: str):
+        self._busy = True
+        self._busy_target = ("client", f"{host_ip}|{share_name}")
+        self._progress_state = "running"
+        self.scan_btn.setEnabled(False)
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
+        self.progress_bar.setValue(5)
+        self.progress_bar.show()
+        self._render_host_cards()
+        self._render_client_cards()
+        self.action_status.setText(f"[5%] Menyambung ke \\\\{host_ip}\\{share_name}...")
+
+        self._connect_worker = ConnectPrinterWorker(host_ip, share_name)
+        self._connect_worker.progress.connect(self._on_worker_progress)
+        self._connect_worker.done.connect(self._on_connect_done)
+        self._connect_worker.start()
+
+    def _on_connect_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        last = (result.get("logs") or ["Proses koneksi selesai."])[-1]
+        if result.get("ok"):
+            self._progress_state = "ok"
+            self.progress_bar.setValue(100)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
+            self.action_status.setText(f"[100%] {last}")
+        else:
+            self._progress_state = "error"
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
+            self.action_status.setText(last)
+        self.scan_btn.setEnabled(True)
+        self._render_host_cards()
+        self._render_client_cards()
+
+
+class LocalSendPage(QWidget):
+    log_emitted = Signal(str)
+    status_changed = Signal(str, str)
+    config_changed = Signal(dict)
+    rename_requested = Signal()
+
+    def __init__(
+        self,
+        alias: str = "",
+        save_dir: str = DEFAULT_SAVE_DIR,
+        quick_save: bool = False,
+        enabled: bool = True,
+        theme: str = "dark",
+        lang: str = "id",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._theme = theme
+        self._lang = lang
+        self._enabled = bool(enabled)
+        self._selected_paths = []
+        self._devices = []
+        self._is_sending = False
+        self._service_active = False
+        self._prog_state = "idle"
+        self._fw_worker = None
+
+        self.service = LocalSendService(alias=alias, save_dir=save_dir, quick_save=quick_save)
+        self.service.devices_updated.connect(self._on_devices_updated)
+        self.service.transfer_progress.connect(self._on_transfer_progress)
+        self.service.incoming_request.connect(self._on_incoming_request)
+        self.service.file_received.connect(self._on_file_received)
+        self.service.receive_failed.connect(self._on_receive_failed)
+        self.service.transfer_finished.connect(self._on_transfer_finished)
+        self.service.log_message.connect(self._on_service_log)
+
+        self._build_ui()
+
+    def update_alias(self, alias: str) -> str:
+        new_alias = self.service.set_alias(alias)
+        self.device_lbl.setText(new_alias)
+        self.log_emitted.emit(f"Identitas LocalSend diperbarui menjadi: {new_alias}")
+        return new_alias
+
+    def apply_language(self, lang: str):
+        self._lang = lang
+        self.section_lbl.setText(tr("localsend_section", lang))
+        self.quicksave_cb.setText(tr("localsend_quicksave", lang))
+        self.file_btn.setText(tr("localsend_pick_file", lang))
+        self.folder_btn.setText(tr("localsend_pick_folder", lang))
+        self.clear_btn.setText(tr("localsend_clear", lang))
+        self.dev_title_lbl.setText(tr("localsend_devices", lang))
+        self._update_toggle_btn()
+        self._render_device_cards()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.section_lbl = QLabel(tr("localsend_section", self._lang))
+        self.section_lbl.setObjectName("SectionTitle")
+        help_btn = QPushButton("?")
+        help_btn.setObjectName("HelpBtn")
+        help_btn.clicked.connect(
+            lambda: HelpDialog("localsend", self._theme, self, lang=self._lang).exec()
+        )
+        top.addWidget(self.section_lbl)
+        top.addStretch()
+        top.addWidget(help_btn)
+        layout.addLayout(top)
+
+        info_card = QFrame()
+        info_card.setObjectName("Card")
+        i_lay = QVBoxLayout(info_card)
+        i_lay.setContentsMargins(12, 10, 12, 10)
+        i_lay.setSpacing(5)
+
+        row_top = QHBoxLayout()
+        row_top.setSpacing(6)
+        self.device_lbl = QLabel(f"{self.service.alias}")
+        self.device_lbl.setObjectName("CardTitle")
+
+        self.rename_btn = QPushButton("Ubah")
+        self.rename_btn.setObjectName("IconBtn")
+        self.rename_btn.setToolTip("Ubah nama laptop & cabang (Pengaturan)")
+        self.rename_btn.clicked.connect(self.rename_requested.emit)
+
+        self.toggle_btn = QPushButton(tr("localsend_toggle_on", self._lang))
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(self._enabled)
+        self.toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_btn.clicked.connect(self._on_toggle_clicked)
+
+        row_top.addWidget(self.device_lbl)
+        row_top.addWidget(self.rename_btn)
+        row_top.addStretch()
+        row_top.addWidget(self.toggle_btn)
+        i_lay.addLayout(row_top)
+
+        self.addr_lbl = QLabel(f"Alamat: {ls_get_local_ip()}:{self.service.port} • Port 53317")
+        self.addr_lbl.setObjectName("SubtitleLabel")
+        i_lay.addWidget(self.addr_lbl)
+
+        self.save_lbl = QLabel(f"Folder simpan: {self.service.save_dir}")
+        self.save_lbl.setObjectName("CardDesc")
+        self.save_lbl.setWordWrap(True)
+        i_lay.addWidget(self.save_lbl)
+
+        self.quicksave_cb = QCheckBox(tr("localsend_quicksave", self._lang))
+        self.quicksave_cb.setChecked(self.service.quick_save)
+        self.quicksave_cb.toggled.connect(self._on_quick_save_toggled)
+        i_lay.addWidget(self.quicksave_cb)
+
+        util_row = QHBoxLayout()
+        util_row.setSpacing(5)
+        scan_btn = QPushButton("↻ Pindai")
+        scan_btn.setObjectName("IconBtn")
+        scan_btn.clicked.connect(self._scan_devices)
+
+        dir_btn = QPushButton("Ubah Folder")
+        dir_btn.setObjectName("IconBtn")
+        dir_btn.clicked.connect(self._choose_save_dir)
+
+        open_btn = QPushButton("Buka")
+        open_btn.setObjectName("IconBtn")
+        open_btn.clicked.connect(self._open_save_dir)
+
+        util_row.addWidget(scan_btn)
+        util_row.addWidget(dir_btn)
+        util_row.addWidget(open_btn)
+        if is_windows():
+            self.fw_btn = QPushButton("Firewall")
+            self.fw_btn.setObjectName("IconBtn")
+            self.fw_btn.setToolTip("Buka izin Firewall TCP/UDP 53317 (butuh Admin)")
+            self.fw_btn.clicked.connect(self._apply_firewall)
+            util_row.addWidget(self.fw_btn)
+        i_lay.addLayout(util_row)
+
+        tip_lbl = QLabel("HP LocalSend: matikan Enkripsi di Pengaturan HP (klik '?' untuk panduan lengkap).")
+        tip_lbl.setObjectName("SubtitleLabel")
+        tip_lbl.setWordWrap(True)
+        i_lay.addWidget(tip_lbl)
+        layout.addWidget(info_card)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.viewport().setObjectName("ScrollViewport")
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QWidget#ScrollViewport { background: transparent; }"
+        )
+
+        body = QWidget()
+        body.setObjectName("ScrollBody")
+        body.setStyleSheet("QWidget#ScrollBody { background: transparent; }")
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(0, 0, 4, 0)
+        b_lay.setSpacing(8)
+
+        pick_card = QFrame()
+        pick_card.setObjectName("Card")
+        p_lay = QVBoxLayout(pick_card)
+        p_lay.setContentsMargins(12, 9, 12, 9)
+        p_lay.setSpacing(6)
+
+        pick_btns = QHBoxLayout()
+        pick_btns.setSpacing(6)
+        self.file_btn = QPushButton(tr("localsend_pick_file", self._lang))
+        self.file_btn.setObjectName("PrimaryBtn")
+        self.file_btn.clicked.connect(self._pick_files)
+
+        self.folder_btn = QPushButton(tr("localsend_pick_folder", self._lang))
+        self.folder_btn.setObjectName("IconBtn")
+        self.folder_btn.clicked.connect(self._pick_folder)
+
+        self.clear_btn = QPushButton(tr("localsend_clear", self._lang))
+        self.clear_btn.setObjectName("IconBtn")
+        self.clear_btn.clicked.connect(self._clear_selection)
+
+        pick_btns.addWidget(self.file_btn)
+        pick_btns.addWidget(self.folder_btn)
+        pick_btns.addWidget(self.clear_btn)
+        p_lay.addLayout(pick_btns)
+
+        self.sel_lbl = QLabel("Belum ada file atau folder dipilih.")
+        self.sel_lbl.setObjectName("CardDesc")
+        self.sel_lbl.setWordWrap(True)
+        p_lay.addWidget(self.sel_lbl)
+        b_lay.addWidget(pick_card)
+
+        self.dev_title_lbl = QLabel(tr("localsend_devices", self._lang))
+        self.dev_title_lbl.setObjectName("SectionTitle")
+        b_lay.addWidget(self.dev_title_lbl)
+
+        self.devices_layout = QVBoxLayout()
+        self.devices_layout.setSpacing(6)
+        b_lay.addLayout(self.devices_layout)
+
+        b_lay.addStretch()
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+
+        prog_card = QFrame()
+        prog_card.setObjectName("Card")
+        pr_lay = QVBoxLayout(prog_card)
+        pr_lay.setContentsMargins(12, 8, 12, 8)
+        pr_lay.setSpacing(4)
+
+        pr_row = QHBoxLayout()
+        self.prog_lbl = QLabel("Siap mengirim atau menerima file.")
+        self.prog_lbl.setObjectName("InfoText")
+        self.prog_lbl.setWordWrap(True)
+
+        self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.setObjectName("IconBtn")
+        self.cancel_btn.clicked.connect(self.service.cancel_send)
+        self.cancel_btn.hide()
+
+        pr_row.addWidget(self.prog_lbl, 1)
+        pr_row.addWidget(self.cancel_btn)
+        pr_lay.addLayout(pr_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setStyleSheet(_progress_style(self._theme))
+        pr_lay.addWidget(self.progress_bar)
+        layout.addWidget(prog_card)
+
+        self._update_toggle_btn()
+        self._render_device_cards()
+
+    def _update_toggle_btn(self):
+        if self._service_active:
+            self.toggle_btn.setText(tr("localsend_toggle_on", self._lang))
+            self.toggle_btn.setStyleSheet(_badge_style("#16A34A", self._theme))
+            self.toggle_btn.setChecked(True)
+        else:
+            self.toggle_btn.setText(tr("localsend_toggle_off", self._lang))
+            self.toggle_btn.setStyleSheet(_badge_style("#64748B", self._theme))
+            self.toggle_btn.setChecked(False)
+
+    def _on_toggle_clicked(self):
+        want_on = self.toggle_btn.isChecked()
+        self._enabled = want_on
+        self.config_changed.emit({"localsend_enabled": want_on})
+        if want_on:
+            self.start_services(force=True)
+        else:
+            self.service.stop()
+            self._service_active = False
+            self._devices = []
+            self._update_toggle_btn()
+            self._render_device_cards()
+            self._set_progress_state("idle")
+            self.prog_lbl.setText("LocalSend dinonaktifkan untuk menghemat sistem.")
+            self.status_changed.emit("off", "LocalSend nonaktif")
+
+    def _set_progress_state(self, state: str):
+        self._prog_state = state
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color(state)))
+
+    def apply_theme(self, theme: str):
+        self._theme = theme
+        self._update_toggle_btn()
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color(self._prog_state)))
+        self._render_device_cards()
+
+    def start_services(self, force: bool = False):
+        if not self._enabled and not force:
+            self._service_active = False
+            self._update_toggle_btn()
+            self.prog_lbl.setText("LocalSend sedang nonaktif (klik tombol NONAKTIF untuk menyalakan).")
+            self.status_changed.emit("off", "LocalSend nonaktif")
+            return
+        ok = self.service.start()
+        self._service_active = ok
+        self._update_toggle_btn()
+        if ok:
+            self.status_changed.emit("on", f"LocalSend aktif ({len(self._devices)} perangkat)")
+        else:
+            self.prog_lbl.setText("Port 53317 sedang dipakai aplikasi lain.")
+            self.status_changed.emit("off", "LocalSend gagal aktif (port 53317 sibuk)")
+
+    def stop_services(self):
+        if self._fw_worker and self._fw_worker.isRunning():
+            self._fw_worker.wait(1500)
+        self.service.stop()
+
+    def _scan_devices(self):
+        if not self._service_active:
+            self.prog_lbl.setText("Nyalakan toggle LocalSend terlebih dahulu.")
+            return
+        self.addr_lbl.setText(f"Alamat: {ls_get_local_ip()}:{self.service.port} • Port 53317")
+        self.service.scan_now()
+        self._set_progress_state("idle")
+        self.prog_lbl.setText("Memindai perangkat LocalSend di jaringan...")
+
+    def _on_quick_save_toggled(self, checked: bool):
+        self.service.set_quick_save(checked)
+        self.config_changed.emit({"localsend_quick_save": bool(checked)})
+        self.log_emitted.emit(f"LocalSend Quick Save: {'Aktif' if checked else 'Nonaktif'}.")
+
+    def _choose_save_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Penyimpanan", self.service.save_dir)
+        if folder:
+            self.service.set_save_dir(folder)
+            self.save_lbl.setText(f"Folder simpan: {folder}")
+            self.config_changed.emit({"localsend_save_dir": folder})
+            self.log_emitted.emit(f"Folder terima LocalSend diubah ke: {folder}")
+
+    def _open_save_dir(self):
+        os.makedirs(self.service.save_dir, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.service.save_dir))
+
+    def _apply_firewall(self):
+        if self._fw_worker and self._fw_worker.isRunning():
+            return
+        self._set_progress_state("running")
+        self.prog_lbl.setText("Mengonfigurasi izin Firewall LocalSend...")
+        self._fw_worker = FirewallWorker()
+        self._fw_worker.done.connect(self._on_fw_done)
+        self._fw_worker.start()
+
+    def _on_fw_done(self, ok: bool, msg: str):
+        self._set_progress_state("ok" if ok else "error")
+        self.prog_lbl.setText(msg)
+        self.log_emitted.emit(msg)
+
+    def _pick_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Pilih File untuk Dikirim")
+        if files:
+            self._selected_paths.extend(p for p in files if p not in self._selected_paths)
+            self._update_selection_label()
+
+    def _pick_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder untuk Dikirim")
+        if folder and folder not in self._selected_paths:
+            self._selected_paths.append(folder)
+            self._update_selection_label()
+
+    def _clear_selection(self):
+        self._selected_paths = []
+        self._update_selection_label()
+
+    def _update_selection_label(self):
+        if not self._selected_paths:
+            self.sel_lbl.setText("Belum ada file atau folder dipilih.")
+            return
+        names = [os.path.basename(p.rstrip("\\/")) for p in self._selected_paths]
+        preview = ", ".join(names[:3])
+        if len(names) > 3:
+            preview += f", +{len(names) - 3} lainnya"
+        self.sel_lbl.setText(f"{len(names)} item siap dikirim: {preview}")
+
+    def _on_devices_updated(self, devices: list):
+        self._devices = devices
+        self._render_device_cards()
+        if self._service_active and not self._is_sending:
+            self.status_changed.emit("on", f"LocalSend aktif ({len(devices)} perangkat)")
+
+    def _render_device_cards(self):
+        _clear_layout(self.devices_layout)
+        if not self._devices:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 10, 12, 10)
+            msg = QLabel("Belum ada perangkat LocalSend lain terdeteksi di Wi-Fi yang sama.")
+            msg.setObjectName("CardDesc")
+            msg.setWordWrap(True)
+            lay.addWidget(msg)
+            self.devices_layout.addWidget(card)
+            return
+
+        for dev in self._devices:
+            card = QFrame()
+            card.setObjectName("Card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(12, 9, 10, 9)
+            row.setSpacing(8)
+
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            t = QLabel(dev.get("alias", dev.get("ip", "Perangkat")))
+            t.setObjectName("CardTitle")
+            d = QLabel(f"{dev.get('device_model', '-')} • {dev.get('ip')}:{dev.get('port')}")
+            d.setObjectName("CardDesc")
+            d.setWordWrap(True)
+            info.addWidget(t)
+            info.addWidget(d)
+
+            proto_badge = QLabel(str(dev.get("protocol", "http")).upper())
+            proto_badge.setStyleSheet(_badge_style("#0284C7", self._theme))
+
+            send_btn = QPushButton(tr("localsend_send", self._lang))
+            send_btn.setObjectName("PrimaryBtn")
+            send_btn.setEnabled(not self._is_sending)
+            send_btn.clicked.connect(lambda _=False, target=dev: self._send_to_device(target))
+
+            row.addLayout(info, 1)
+            row.addWidget(proto_badge)
+            row.addWidget(send_btn)
+            self.devices_layout.addWidget(card)
+
+    def _send_to_device(self, device: dict):
+        if not self._selected_paths:
+            self._pick_files()
+            if not self._selected_paths:
+                return
+        self._is_sending = True
+        self._set_progress_state("running")
+        self.cancel_btn.show()
+        self.progress_bar.setValue(0)
+        self._render_device_cards()
+        self.status_changed.emit("busy", f"Mengirim file ke {device.get('alias', '-')}")
+        self.service.send_paths_async(device, list(self._selected_paths))
+
+    def _on_transfer_progress(self, direction: str, pct: float, label: str):
+        self._set_progress_state("running" if pct < 1.0 else "ok")
+        self.progress_bar.setValue(int(max(0.0, min(1.0, pct)) * 100))
+        self.prog_lbl.setText(label)
+        if pct < 1.0:
+            self.status_changed.emit("busy", label)
+
+    def _on_incoming_request(self, req: dict):
+        dlg = IncomingTransferDialog(req, self._theme, self)
+        accepted = bool(dlg.exec())
+        self.service.respond_incoming(req["session_id"], accepted)
+
+    def _on_file_received(self, sender_alias: str, dest_path: str):
+        self._set_progress_state("ok")
+        self.progress_bar.setValue(100)
+        self.prog_lbl.setText(f"Diterima dari {sender_alias}: {os.path.basename(dest_path)}")
+        if self._service_active and not self._is_sending:
+            self.status_changed.emit("on", f"LocalSend aktif ({len(self._devices)} perangkat)")
+
+    def _on_receive_failed(self, msg: str):
+        self._set_progress_state("error")
+        self.prog_lbl.setText(msg)
+        if self._service_active and not self._is_sending:
+            self.status_changed.emit("on", f"LocalSend aktif ({len(self._devices)} perangkat)")
+
+    def _on_transfer_finished(self, ok: bool, msg: str):
+        self._is_sending = False
+        self.cancel_btn.hide()
+        self._set_progress_state("ok" if ok else "error")
+        self.prog_lbl.setText(msg)
+        self.log_emitted.emit(msg)
+        if ok:
+            self.progress_bar.setValue(100)
+        self._render_device_cards()
+        if self._service_active:
+            self.status_changed.emit("on", f"LocalSend aktif ({len(self._devices)} perangkat)")
+
+    def _on_service_log(self, msg: str):
+        self.log_emitted.emit(msg)

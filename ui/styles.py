@@ -86,6 +86,10 @@ QPushButton#NavTab:checked {
     color: #FFFFFF;
 }
 
+QPushButton#NavTab:disabled {
+    color: #475569;
+}
+
 QPushButton#IconBtn {
     background-color: #22303F;
     color: #E2E8F0;
@@ -99,6 +103,11 @@ QPushButton#IconBtn {
 QPushButton#IconBtn:hover {
     background-color: #2AABEE;
     color: #FFFFFF;
+}
+
+QPushButton#IconBtn:disabled {
+    background-color: #1B2733;
+    color: #64748B;
 }
 
 QPushButton#HelpBtn {
@@ -131,6 +140,51 @@ QPushButton#PrimaryBtn {
 
 QPushButton#PrimaryBtn:hover {
     background-color: #229ED9;
+}
+
+QPushButton#PrimaryBtn:disabled {
+    background-color: #334155;
+    color: #64748B;
+}
+
+QCheckBox {
+    font-size: 11px;
+    color: #CBD5E1;
+    spacing: 7px;
+}
+
+QCheckBox::indicator {
+    width: 10px;
+    height: 10px;
+    border: 2px solid #475569;
+    border-radius: 4px;
+    background-color: #0E1621;
+}
+
+QCheckBox::indicator:hover {
+    border: 2px solid #2AABEE;
+}
+
+QCheckBox::indicator:checked {
+    width: 6px;
+    height: 6px;
+    border: 4px solid #2AABEE;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}
+
+QLineEdit#InlineEdit {
+    background-color: #0E1621;
+    color: #FFFFFF;
+    border: 1px solid #2AABEE;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QLineEdit#InlineEdit:focus {
+    border: 1.5px solid #38BDF8;
 }
 
 QTextEdit#LogBox {
@@ -252,6 +306,10 @@ QPushButton#NavTab:checked {
     color: #FFFFFF;
 }
 
+QPushButton#NavTab:disabled {
+    color: #94A3B8;
+}
+
 QPushButton#IconBtn {
     background-color: #E2E8F0;
     color: #1E293B;
@@ -265,6 +323,11 @@ QPushButton#IconBtn {
 QPushButton#IconBtn:hover {
     background-color: #2AABEE;
     color: #FFFFFF;
+}
+
+QPushButton#IconBtn:disabled {
+    background-color: #E2E8F0;
+    color: #94A3B8;
 }
 
 QPushButton#HelpBtn {
@@ -297,6 +360,51 @@ QPushButton#PrimaryBtn {
 
 QPushButton#PrimaryBtn:hover {
     background-color: #229ED9;
+}
+
+QPushButton#PrimaryBtn:disabled {
+    background-color: #CBD5E1;
+    color: #64748B;
+}
+
+QCheckBox {
+    font-size: 11px;
+    color: #334155;
+    spacing: 7px;
+}
+
+QCheckBox::indicator {
+    width: 10px;
+    height: 10px;
+    border: 2px solid #94A3B8;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}
+
+QCheckBox::indicator:hover {
+    border: 2px solid #2AABEE;
+}
+
+QCheckBox::indicator:checked {
+    width: 6px;
+    height: 6px;
+    border: 4px solid #2AABEE;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}
+
+QLineEdit#InlineEdit {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #2AABEE;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QLineEdit#InlineEdit:focus {
+    border: 1.5px solid #0284C7;
 }
 
 QTextEdit#LogBox {

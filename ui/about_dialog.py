@@ -1,21 +1,46 @@
 import os
-import platform
+import re
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QDesktopServices, QPixmap, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QTextBrowser, QVBoxLayout
 )
-from core.updater import UpdateChecker, run_uninstall_script
+from core.i18n import tr
+from core.updater import UpdateChecker
 from ui.styles import get_theme_qss
 from ui.widgets import LogoAvatar
 
+PORTFOLIO_URL = "https://dudungtoa.github.io/my-cv/"
+GITHUB_URL = "https://github.com/dudungtoa/kangtoa-lokal-server"
+SAWERIA_URL = "https://saweria.co/dudungtoa"
 
-class UninstallConfirmDialog(QDialog):
-    def __init__(self, theme="dark", parent=None):
+
+def _clean_markdown_for_mobile(md_text: str) -> str:
+    """Membersihkan sisa skrip/badge gambar eksternal agar rapi di layar mobile-style."""
+    text = md_text or ""
+    # Buang sisa skrip PowerShell bila ada
+    text = re.sub(r"^\s*\$readme\s*=\s*@'[\r\n]*", "", text)
+    text = re.sub(r"\s*'@[\s\S]*\Z", "", text)
+    # Buang tag HTML img & badge markdown eksternal yang memicu ikon kertas kosong
+    text = re.sub(r"<img[^>]*>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    # Buang div/p center HTML kosong
+    text = re.sub(r"</?(?:div|p|center)[^>]*>", "", text, flags=re.IGNORECASE)
+    # Rapikan spasi baris berlebih
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+class ReadmeDialog(QDialog):
+    def __init__(self, theme: str = "dark", lang: str = "id", parent=None):
         super().__init__(parent)
+        self._theme = theme
+        self._lang = "en" if str(lang).lower().startswith("en") else "id"
+        self._drag_offset = None
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(365)
+        self.setFixedSize(410, 560)
         self.setStyleSheet(get_theme_qss(theme))
 
         root = QVBoxLayout(self)
@@ -24,59 +49,223 @@ class UninstallConfirmDialog(QDialog):
         box = QFrame()
         box.setObjectName("MainContainer")
         layout = QVBoxLayout(box)
-        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        title = QLabel("Konfirmasi Uninstall KLS")
+        hdr = QHBoxLayout()
+        title = QLabel(tr("about_app_btn", self._lang))
         title.setObjectName("TitleLabel")
-        layout.addWidget(title)
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("IconBtn")
+        close_btn.setFixedSize(26, 26)
+        close_btn.clicked.connect(self.accept)
+        hdr.addWidget(title, 1)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
 
-        msg_text = (
-            "Tindakan ini akan menutup aplikasi, menghapus pintasan Desktop, "
-            "dan menghapus seluruh folder instalasi KLS dari komputer Anda."
+        self.viewer = QTextBrowser()
+        self.viewer.setOpenExternalLinks(True)
+        self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.viewer.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+
+        bg = "#FFFFFF" if theme == "light" else "#090E15"
+        fg = "#1E293B" if theme == "light" else "#E2E8F0"
+        h_color = "#0284C7" if theme == "light" else "#38BDF8"
+        border = "#CBD5E1" if theme == "light" else "#1E2C3A"
+        self.viewer.setStyleSheet(
+            f"QTextBrowser {{ background-color: {bg}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 12px; padding: 12px; "
+            f"font-family: 'Segoe UI', 'Inter', sans-serif; font-size: 12px; }}"
         )
-        if os.path.exists(os.path.join(os.getcwd(), ".git")):
-            msg_text += (
-                "\n\nPERINGATAN: Folder ini terdeteksi memiliki repositori Git (.git). "
-                "Pastikan ini bukan folder kode sumber development Anda."
-            )
+        self.viewer.document().setDefaultStyleSheet(
+            f"body {{ color: {fg}; font-family: 'Segoe UI', sans-serif; font-size: 12px; line-height: 1.5; }}"
+            f"h1 {{ font-size: 16px; color: {h_color}; margin-top: 6px; margin-bottom: 6px; }}"
+            f"h2 {{ font-size: 14px; color: {h_color}; margin-top: 12px; margin-bottom: 4px; }}"
+            f"h3 {{ font-size: 12.5px; color: {fg}; margin-top: 8px; margin-bottom: 4px; }}"
+            f"p {{ margin-top: 4px; margin-bottom: 8px; }}"
+            f"ul {{ margin-left: 16px; margin-top: 2px; margin-bottom: 8px; }}"
+            f"li {{ margin-bottom: 4px; }}"
+            f"a {{ color: {h_color}; text-decoration: none; }}"
+            f"code {{ font-family: Consolas, monospace; font-size: 11px; }}"
+        )
 
-        desc = QLabel(msg_text)
-        desc.setObjectName("BodyText")
-        desc.setWordWrap(True)
-        layout.addWidget(desc)
+        self.viewer.setMarkdown(self._load_local_readme())
+        layout.addWidget(self.viewer, 1)
 
         btn_row = QHBoxLayout()
-        cancel_btn = QPushButton("Batal")
-        cancel_btn.setObjectName("IconBtn")
-        cancel_btn.clicked.connect(self.reject)
+        gh_btn = QPushButton("GitHub Repo")
+        gh_btn.setObjectName("IconBtn")
+        gh_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL)))
 
-        confirm_btn = QPushButton("Ya, Hapus Aplikasi")
-        confirm_btn.setStyleSheet(
-            "background-color: #DC2626; color: #FFFFFF; border: none; "
-            "border-radius: 10px; padding: 9px 14px; font-size: 12px; font-weight: 700;"
-        )
-        confirm_btn.clicked.connect(self.accept)
+        ok_btn = QPushButton(tr("btn_close", self._lang))
+        ok_btn.setObjectName("PrimaryBtn")
+        ok_btn.clicked.connect(self.accept)
 
-        btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(confirm_btn, 1)
+        btn_row.addWidget(gh_btn)
+        btn_row.addWidget(ok_btn, 1)
         layout.addLayout(btn_row)
+        root.addWidget(box)
+
+    def _load_local_readme(self) -> str:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        preferred = "README_EN.md" if self._lang == "en" else "README.md"
+        for name in (preferred, "README.md"):
+            path = os.path.join(base_dir, name)
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        return _clean_markdown_for_mobile(f.read())
+                except Exception:
+                    pass
+        return (
+            "Local README file not found."
+            if self._lang == "en"
+            else "File README.md lokal tidak ditemukan."
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+
+
+class SupportDialog(QDialog):
+    def __init__(self, theme: str = "dark", lang: str = "id", parent=None):
+        super().__init__(parent)
+        self._theme = theme
+        self._lang = "en" if str(lang).lower().startswith("en") else "id"
+        self._drag_offset = None
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedWidth(390)
+        self.setStyleSheet(get_theme_qss(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        box = QFrame()
+        box.setObjectName("MainContainer")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        title = QLabel(tr("donate_title", self._lang))
+        title.setObjectName("TitleLabel")
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("IconBtn")
+        close_btn.setFixedSize(26, 26)
+        close_btn.clicked.connect(self.accept)
+        hdr.addWidget(title, 1)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
+
+        logo_row = QHBoxLayout()
+        logo_row.addStretch()
+        logo_row.addWidget(LogoAvatar(size=46))
+        logo_row.addStretch()
+        layout.addLayout(logo_row)
+
+        body = QLabel(tr("donate_body", self._lang))
+        body.setObjectName("BodyText")
+        body.setAlignment(Qt.AlignCenter)
+        body.setWordWrap(True)
+        layout.addWidget(body)
+
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        qr_path = os.path.join(base_dir, "assets", "qr-saweria.png")
+        if os.path.exists(qr_path):
+            qr_card = QFrame()
+            qr_card.setStyleSheet(
+                "QFrame { background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 12px; }"
+            )
+            qr_lay = QVBoxLayout(qr_card)
+            qr_lay.setContentsMargins(10, 10, 10, 10)
+            qr_lbl = QLabel()
+            qr_lbl.setAlignment(Qt.AlignCenter)
+            src_pix = QPixmap(qr_path)
+            if not src_pix.isNull():
+                # FastTransformation menjaga tepi kotak QR tetap tajam (tidak blur)
+                scaled = src_pix.scaled(
+                    210, 210, Qt.KeepAspectRatio, Qt.FastTransformation
+                )
+                qr_lbl.setPixmap(scaled)
+            qr_lay.addWidget(qr_lbl)
+            layout.addWidget(qr_card, alignment=Qt.AlignCenter)
+
+            qr_hint = QLabel(
+                "Scan with your Phone Camera to open Saweria (not direct QRIS payment)."
+                if self._lang == "en"
+                else "Scan pakai Kamera HP untuk membuka halaman Saweria (bukan QRIS langsung)."
+            )
+            qr_hint.setObjectName("SubtitleLabel")
+            qr_hint.setAlignment(Qt.AlignCenter)
+            qr_hint.setWordWrap(True)
+            layout.addWidget(qr_hint)
+
+        open_btn = QPushButton(tr("donate_open_btn", self._lang))
+        open_btn.setObjectName("PrimaryBtn")
+        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(SAWERIA_URL)))
+        layout.addWidget(open_btn)
+
+        sec_row = QHBoxLayout()
+        self.copy_btn = QPushButton(tr("donate_copy_btn", self._lang))
+        self.copy_btn.setObjectName("IconBtn")
+        self.copy_btn.clicked.connect(self._copy_link)
+
+        close_b = QPushButton(tr("btn_close", self._lang))
+        close_b.setObjectName("IconBtn")
+        close_b.clicked.connect(self.accept)
+
+        sec_row.addWidget(self.copy_btn, 1)
+        sec_row.addWidget(close_b)
+        layout.addLayout(sec_row)
+
+        note = QLabel(tr("donate_note", self._lang))
+        note.setObjectName("SubtitleLabel")
+        note.setAlignment(Qt.AlignCenter)
+        note.setWordWrap(True)
+        layout.addWidget(note)
 
         root.addWidget(box)
+
+    def _copy_link(self):
+        QApplication.clipboard().setText(SAWERIA_URL)
+        self.copy_btn.setText(tr("donate_copied", self._lang))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
 
 
 class AboutDialog(QDialog):
     update_found = Signal(dict)
 
-    def __init__(self, version_info: dict, theme="dark", parent=None):
+    def __init__(self, version_info: dict, theme: str = "dark", parent=None, lang: str = "id"):
         super().__init__(parent)
+        self.version_info = version_info or {}
+        self._theme = theme
+        self._lang = "en" if str(lang).lower().startswith("en") else "id"
+        self._checker = None
+        self._drag_offset = None
+
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(375)
+        self.setFixedWidth(370)
         self.setStyleSheet(get_theme_qss(theme))
-        self.version_info = version_info
-        self._theme = theme
-        self._checker = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -84,131 +273,123 @@ class AboutDialog(QDialog):
         box = QFrame()
         box.setObjectName("MainContainer")
         layout = QVBoxLayout(box)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(9)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        title = QLabel("Tentang & Pengembang")
+        hdr = QHBoxLayout()
+        title = QLabel(tr("about_title", self._lang))
         title.setObjectName("TitleLabel")
         close_btn = QPushButton("✕")
         close_btn.setObjectName("IconBtn")
+        close_btn.setFixedSize(26, 26)
         close_btn.clicked.connect(self.accept)
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(close_btn)
-        layout.addLayout(header)
+        hdr.addWidget(title, 1)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
 
         logo_row = QHBoxLayout()
         logo_row.addStretch()
-        logo_row.addWidget(LogoAvatar(size=64))
+        logo_row.addWidget(LogoAvatar(size=56))
         logo_row.addStretch()
         layout.addLayout(logo_row)
 
-        app_lbl = QLabel(f"{version_info.get('app_name')}  •  v{version_info.get('version')}")
+        ver_txt = self.version_info.get("version", "0.2.0-beta")
+        app_lbl = QLabel(f"KLS (KangToa Lokal Server) • v{ver_txt}")
+        app_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #2AABEE;")
         app_lbl.setAlignment(Qt.AlignCenter)
-        app_lbl.setStyleSheet("color: #2AABEE; font-weight: 700; font-size: 12px;")
         layout.addWidget(app_lbl)
 
-        self.status_lbl = QLabel("")
-        self.status_lbl.setAlignment(Qt.AlignCenter)
-        self.status_lbl.setStyleSheet("color: #22C55E; font-size: 11px; font-weight: 600;")
-        self.status_lbl.hide()
-        layout.addWidget(self.status_lbl)
-
-        desc = QLabel(
+        desc_id = (
             "Proyek open source (MIT License) untuk memudahkan operasional jaringan kantor, "
-            "sharing printer otomatis, transfer file lokal, dan kendali server jarak jauh.\n\n"
-            "Terbuka untuk konsultasi implementasi sistem maupun kolaborasi pengembangan proyek."
+            "sharing printer otomatis, transfer file lokal, dan kendali server jarak jauh."
         )
+        desc_en = (
+            "An open-source (MIT License) desktop utility for office networking, "
+            "automatic printer sharing, local file transfers, and remote server tools."
+        )
+        desc = QLabel(desc_en if self._lang == "en" else desc_id)
         desc.setObjectName("BodyText")
+        desc.setAlignment(Qt.AlignCenter)
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        cv_btn = QPushButton("Portofolio && Konsultasi Project (CV)")
-        cv_btn.setObjectName("PrimaryBtn")
-        cv_btn.clicked.connect(self._open_cv)
-        layout.addWidget(cv_btn)
+        readme_btn = QPushButton(tr("about_app_btn", self._lang))
+        readme_btn.setObjectName("IconBtn")
+        readme_btn.clicked.connect(lambda: ReadmeDialog(self._theme, self._lang, self).exec())
+        layout.addWidget(readme_btn)
+
+        donate_btn = QPushButton(f"♥ {tr('about_donate_btn', self._lang)}")
+        donate_btn.setObjectName("PrimaryBtn")
+        donate_btn.clicked.connect(lambda: SupportDialog(self._theme, self._lang, self).exec())
+        layout.addWidget(donate_btn)
 
         row1 = QHBoxLayout()
+        cv_btn = QPushButton("Portofolio (CV)")
+        cv_btn.setObjectName("IconBtn")
+        cv_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(PORTFOLIO_URL)))
+
         gh_btn = QPushButton("GitHub Repo")
         gh_btn.setObjectName("IconBtn")
-        gh_btn.clicked.connect(self._open_github)
+        gh_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL)))
 
-        self.copy_btn = QPushButton("Salin Info Sistem")
-        self.copy_btn.setObjectName("IconBtn")
-        self.copy_btn.clicked.connect(self._copy_sysinfo)
-
+        row1.addWidget(cv_btn)
         row1.addWidget(gh_btn)
-        row1.addWidget(self.copy_btn)
         layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        self.check_btn = QPushButton("Cek Pembaruan")
-        self.check_btn.setObjectName("IconBtn")
-        self.check_btn.clicked.connect(self._check_update)
+        self.upd_btn = QPushButton("Check Updates" if self._lang == "en" else "Cek Pembaruan")
+        self.upd_btn.setObjectName("IconBtn")
+        self.upd_btn.clicked.connect(self._check_update)
 
-        uninstall_btn = QPushButton("Uninstall Aplikasi")
-        uninstall_btn.setStyleSheet(
-            "background-color: #2A161D; color: #F87171; border: 1px solid #EF4444; "
-            "border-radius: 10px; padding: 5px 10px; font-size: 12px; font-weight: 700;"
-        )
-        uninstall_btn.clicked.connect(self._confirm_uninstall)
+        self.copy_btn = QPushButton("Copy Repo" if self._lang == "en" else "Salin Repo")
+        self.copy_btn.setObjectName("IconBtn")
+        self.copy_btn.clicked.connect(self._copy_repo)
 
-        row2.addWidget(self.check_btn, 1)
-        row2.addWidget(uninstall_btn)
+        row2.addWidget(self.upd_btn)
+        row2.addWidget(self.copy_btn)
         layout.addLayout(row2)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setObjectName("SubtitleLabel")
+        self.status_lbl.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.status_lbl)
 
         root.addWidget(box)
 
-    def _confirm_uninstall(self):
-        dlg = UninstallConfirmDialog(self._theme, self)
-        if dlg.exec():
-            run_uninstall_script()
-            self.accept()
-            if self.parent():
-                self.parent().close()
-            QApplication.quit()
+    def _copy_repo(self):
+        QApplication.clipboard().setText(GITHUB_URL)
+        self.copy_btn.setText(tr("donate_copied", self._lang))
 
     def _check_update(self):
-        self.check_btn.setEnabled(False)
-        self.check_btn.setText("Memeriksa...")
+        self.upd_btn.setEnabled(False)
+        self.status_lbl.setText(
+            "Checking GitHub..." if self._lang == "en" else "Memeriksa GitHub..."
+        )
         self._checker = UpdateChecker(self.version_info)
         self._checker.update_available.connect(self._on_update_found)
-        self._checker.up_to_date.connect(self._on_up_to_date)
-        self._checker.check_failed.connect(self._on_check_failed)
+        self._checker.finished.connect(self._on_check_done)
         self._checker.start()
 
     def _on_update_found(self, info: dict):
-        self.accept()
+        self.status_lbl.setText(f"Update available: v{info.get('version')}")
         self.update_found.emit(info)
 
-    def _on_up_to_date(self, ver: str):
-        self.check_btn.setEnabled(True)
-        self.check_btn.setText("Cek Pembaruan")
-        self.status_lbl.setText(f"Aplikasi sudah versi terbaru (v{ver}).")
-        self.status_lbl.setStyleSheet("color: #22C55E; font-size: 11px; font-weight: 600;")
-        self.status_lbl.show()
+    def _on_check_done(self):
+        self.upd_btn.setEnabled(True)
+        if not self.status_lbl.text().startswith("Update"):
+            self.status_lbl.setText(
+                "You are using the latest version."
+                if self._lang == "en"
+                else "Anda sudah memakai versi terbaru."
+            )
 
-    def _on_check_failed(self, err: str):
-        self.check_btn.setEnabled(True)
-        self.check_btn.setText("Cek Pembaruan")
-        self.status_lbl.setText(err)
-        self.status_lbl.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 600;")
-        self.status_lbl.show()
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
-    def _open_cv(self):
-        url = self.version_info.get("developer_url", "https://dudungtoa.github.io/my-cv/")
-        QDesktopServices.openUrl(QUrl(url))
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
 
-    def _open_github(self):
-        repo = self.version_info.get("repo", "dudungtoa/kangtoa-lokal-server")
-        QDesktopServices.openUrl(QUrl(f"https://github.com/{repo}"))
-
-    def _copy_sysinfo(self):
-        info = (
-            f"Aplikasi: {self.version_info.get('app_name')} v{self.version_info.get('version')}\n"
-            f"OS: {platform.system()} {platform.release()} ({platform.machine()})\n"
-            f"Developer: https://dudungtoa.github.io/my-cv/"
-        )
-        QGuiApplication.clipboard().setText(info)
-        self.copy_btn.setText("Tersalin!")
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
