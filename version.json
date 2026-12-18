@@ -1,5 +1,5 @@
 {
-  "version": "0.2.3-beta",
+  "version": "0.2.4-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Pembaruan v0.2.3-beta: Aktifkan format Share Name baku KLS-[Printer]-[Cabang], timeout instalasi driver 120 detik + verifikasi ulang anti-error palsu, Toast Notification elegan di Host (Normal & Minimalis), animasi progress bar indeterminate + riwayat 5 job terakhir, serta pembersihan error SSLError LocalSend."
+  "changelog": "Rilis uji coba v0.2.4-beta: Riwayat cetak berhalaman (5 job/halaman) dengan checkbox hapus dan cetak ulang dari cache, animasi progress bar looping langsung sejak 0%, efek glassmorphism transparan + blur pada Mode Normal, serta pembersihan otomatis latar putih pada seluruh ikon logo."
 }

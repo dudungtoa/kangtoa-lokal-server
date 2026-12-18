@@ -1,3 +1,4 @@
+from core.icon_helper import ensure_transparent_icons
 import ctypes
 import os
 import sys
@@ -207,6 +208,10 @@ def run_gui():
 
 
 if __name__ == "__main__":
+    try:
+        ensure_transparent_icons()
+    except Exception:
+        pass
     if "--bridge" in sys.argv:
         print("Mode VPS Bridge akan tersedia pada Fase 4.")
     else:

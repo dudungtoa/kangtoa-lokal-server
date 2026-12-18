@@ -81,6 +81,7 @@ def _progress_color(state: str) -> str:
     return "#2AABEE"
 
 
+
 class DetectPrintersWorker(QThread):
     done = Signal(list)
 
@@ -273,6 +274,10 @@ class PrinterPage(QWidget):
         self._disconnect_worker = None
         self._seen_job_ids = set()
         self._recent_jobs = []
+        self._history_page = 1
+        self._history_page_size = 5
+        self._history_selected = set()
+        self._history_expanded = set()
         self._local_queues = {}
         self._broadcaster = None
         self._listener = None
@@ -433,6 +438,15 @@ class PrinterPage(QWidget):
         self.queue_list_layout.setSpacing(6)
         b_lay.addLayout(self.queue_list_layout)
 
+        self.recent_title_lbl = QLabel("RIWAYAT CETAK (5 PER HALAMAN)")
+        self.recent_title_lbl.setObjectName("SectionLabel")
+        b_lay.addWidget(self.recent_title_lbl)
+
+        self.recent_jobs_box = QVBoxLayout()
+        self.recent_jobs_box.setSpacing(6)
+        b_lay.addLayout(self.recent_jobs_box)
+        self._render_recent_jobs()
+
         self.client_title_lbl = QLabel(tr("printer_client_list", self._lang))
         self.client_title_lbl.setObjectName("SectionTitle")
         b_lay.addWidget(self.client_title_lbl)
@@ -572,6 +586,36 @@ class PrinterPage(QWidget):
         self._queue_worker.start()
 
     def _on_queues_polled(self, queues: dict):
+
+        # Auto-catat setiap job baru/aktif ke Riwayat Cetak (newest first, maks 50)
+        try:
+            changed = False
+            ts = datetime.now().strftime("%H:%M:%S")
+            existing_ids = {
+                (e.get("printer"), int(e.get("id") or 0))
+                for e in self._recent_jobs
+                if isinstance(e, dict)
+            }
+            for p_name, jobs in (queues or {}).items():
+                for j in (jobs or []):
+                    jid = int(j.get("id") or 0)
+                    if not jid:
+                        continue
+                    if (p_name, jid) not in existing_ids:
+                        doc = str(j.get("document") or j.get("name") or f"Job #{jid}")
+                        self._recent_jobs.insert(0, {
+                            "time": ts,
+                            "printer": p_name,
+                            "id": jid,
+                            "doc": doc,
+                        })
+                        existing_ids.add((p_name, jid))
+                        changed = True
+            if changed:
+                self._recent_jobs = self._recent_jobs[:50]
+                self._render_recent_jobs()
+        except Exception:
+            pass
         self._local_queues = queues or {}
         if self._broadcaster and self._broadcaster.isRunning():
             self._broadcaster.update_queues(self._local_queues)
@@ -583,7 +627,7 @@ class PrinterPage(QWidget):
                     doc = str(j.get("document") or "Dokumen")
                     ts = datetime.now().strftime("%H:%M:%S")
                     self._recent_jobs.insert(0, {"time": ts, "printer": p_name, "id": int(j.get("id") or 0), "doc": doc})
-                    self._recent_jobs = self._recent_jobs[:5]
+                    self._recent_jobs = self._recent_jobs[:50]
                     show_toast(
                         "Job Cetak Masuk",
                         f"{doc} -> {p_name}",
@@ -804,6 +848,242 @@ class PrinterPage(QWidget):
         self.action_status.setText(msg)
         self.log_emitted.emit(msg)
         self._poll_queues()
+
+    def _hist_key(self, entry):
+        if isinstance(entry, dict):
+            return (entry.get("printer", ""), int(entry.get("id") or 0), entry.get("time", ""))
+        return ("", 0, str(entry))
+
+    def _toggle_hist_expand(self, key):
+        if key in self._history_expanded:
+            self._history_expanded.discard(key)
+        else:
+            self._history_expanded.add(key)
+        self._render_recent_jobs()
+
+    def _toggle_hist_select(self, key, checked: bool):
+        if checked:
+            self._history_selected.add(key)
+        else:
+            self._history_selected.discard(key)
+        self._render_recent_jobs()
+
+    def _delete_hist_selected(self):
+        if not self._history_selected:
+            return
+        for entry in list(self._recent_jobs):
+            k = self._hist_key(entry)
+            if k in self._history_selected:
+                if isinstance(entry, dict) and entry.get("printer") and entry.get("id"):
+                    try:
+                        self._queue_action(entry["printer"], int(entry["id"]), "remove")
+                    except Exception:
+                        pass
+                self._recent_jobs.remove(entry)
+        self._history_selected.clear()
+        self._history_expanded.clear()
+        self._render_recent_jobs()
+
+    def _clear_hist_all(self):
+        for entry in list(self._recent_jobs):
+            if isinstance(entry, dict) and entry.get("printer") and entry.get("id"):
+                try:
+                    self._queue_action(entry["printer"], int(entry["id"]), "remove")
+                except Exception:
+                    pass
+        self._recent_jobs.clear()
+        self._history_selected.clear()
+        self._history_expanded.clear()
+        self._history_page = 1
+        self._render_recent_jobs()
+
+    def _change_hist_page(self, delta: int):
+        total = max(1, (len(self._recent_jobs) + self._history_page_size - 1) // self._history_page_size)
+        self._history_page = max(1, min(total, self._history_page + delta))
+        self._render_recent_jobs()
+
+    def _render_recent_jobs(self):
+        if not hasattr(self, "recent_jobs_box"):
+            return
+        while self.recent_jobs_box.count():
+            child = self.recent_jobs_box.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+            elif child.layout():
+                while child.layout().count():
+                    sub = child.layout().takeAt(0)
+                    if sub.widget():
+                        sub.widget().deleteLater()
+
+        is_dark = getattr(self, "_theme", "dark") == "dark"
+        fg_main = "#F8FAFC" if is_dark else "#0F172A"
+        fg_muted = "#94A3B8" if is_dark else "#64748B"
+        btn_neutral_bg = "rgba(148, 163, 184, 0.16)" if is_dark else "rgba(15, 23, 42, 0.08)"
+        btn_neutral_hover = "rgba(148, 163, 184, 0.28)" if is_dark else "rgba(15, 23, 42, 0.14)"
+        btn_neutral_bd = "rgba(148, 163, 184, 0.28)" if is_dark else "rgba(15, 23, 42, 0.16)"
+
+        danger_style = (
+            "QPushButton { background: rgba(239, 68, 68, 0.16); color: #F87171; "
+            "border: 1px solid rgba(239, 68, 68, 0.45); border-radius: 7px; "
+            "padding: 4px 12px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(239, 68, 68, 0.30); color: #FFFFFF; }"
+            "QPushButton:disabled { background: rgba(148, 163, 184, 0.10); color: #64748B; "
+            "border: 1px solid rgba(148, 163, 184, 0.20); }"
+        )
+        if not is_dark:
+            danger_style = (
+                "QPushButton { background: rgba(220, 38, 38, 0.10); color: #DC2626; "
+                "border: 1px solid rgba(220, 38, 38, 0.35); border-radius: 7px; "
+                "padding: 4px 12px; font-size: 11px; font-weight: 600; }"
+                "QPushButton:hover { background: #DC2626; color: #FFFFFF; }"
+                "QPushButton:disabled { background: rgba(15, 23, 42, 0.05); color: #94A3B8; "
+                "border: 1px solid rgba(15, 23, 42, 0.12); }"
+            )
+
+        primary_style = (
+            "QPushButton { background: #0EA5E9; color: #FFFFFF; border: none; "
+            "border-radius: 7px; padding: 4px 14px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #0284C7; }"
+        )
+        neutral_style = (
+            f"QPushButton {{ background: {btn_neutral_bg}; color: {fg_main}; "
+            f"border: 1px solid {btn_neutral_bd}; border-radius: 7px; "
+            f"padding: 4px 12px; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {btn_neutral_hover}; }}"
+            f"QPushButton:disabled {{ color: {fg_muted}; opacity: 0.5; }}"
+        )
+
+        # Pastikan warna judul section ikut serasi biru seperti Antrian Cetak
+        if hasattr(self, "recent_title_lbl"):
+            self.recent_title_lbl.setStyleSheet(
+                "color: #38BDF8; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; margin-top: 4px;"
+                if is_dark
+                else "color: #0284C7; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; margin-top: 4px;"
+            )
+
+        if not self._recent_jobs:
+            empty = QFrame()
+            empty.setObjectName("Card")
+            el = QHBoxLayout(empty)
+            el.setContentsMargins(12, 10, 12, 10)
+            lbl = QLabel("Belum ada riwayat cetak terbaru.")
+            lbl.setObjectName("CardDesc")
+            el.addWidget(lbl)
+            self.recent_jobs_box.addWidget(empty)
+            return
+
+        from PySide6.QtWidgets import QCheckBox
+        total_pages = max(1, (len(self._recent_jobs) + self._history_page_size - 1) // self._history_page_size)
+        self._history_page = max(1, min(total_pages, self._history_page))
+        start = (self._history_page - 1) * self._history_page_size
+        page_items = self._recent_jobs[start:start + self._history_page_size]
+
+        # Toolbar kompak
+        tb = QHBoxLayout()
+        tb.setSpacing(8)
+        del_btn = QPushButton(f"Hapus Terpilih ({len(self._history_selected)})")
+        del_btn.setFixedHeight(28)
+        del_btn.setCursor(Qt.PointingHandCursor)
+        del_btn.setStyleSheet(danger_style)
+        del_btn.setEnabled(bool(self._history_selected))
+        del_btn.clicked.connect(self._delete_hist_selected)
+
+        clr_btn = QPushButton("Bersihkan Semua")
+        clr_btn.setFixedHeight(28)
+        clr_btn.setCursor(Qt.PointingHandCursor)
+        clr_btn.setStyleSheet(neutral_style)
+        clr_btn.clicked.connect(self._clear_hist_all)
+
+        tb.addWidget(del_btn)
+        tb.addStretch(1)
+        tb.addWidget(clr_btn)
+        self.recent_jobs_box.addLayout(tb)
+
+        for entry in page_items:
+            k = self._hist_key(entry)
+            is_exp = k in self._history_expanded
+            card = QFrame()
+            card.setObjectName("Card")
+            vlay = QVBoxLayout(card)
+            vlay.setContentsMargins(12, 9, 12, 9)
+            vlay.setSpacing(6)
+
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            cb = QCheckBox()
+            cb.setChecked(k in self._history_selected)
+            cb.setCursor(Qt.PointingHandCursor)
+            cb.toggled.connect(lambda checked, key=k: self._toggle_hist_select(key, checked))
+            row.addWidget(cb)
+
+            if isinstance(entry, dict):
+                txt = f"[{entry['time']}]  {entry['doc']}  |  {entry['printer']}"
+                p_name, j_id = entry["printer"], int(entry["id"])
+            else:
+                txt = str(entry).replace("?", "|")
+                p_name, j_id = "", 0
+
+            title_btn = QPushButton(txt)
+            title_btn.setCursor(Qt.PointingHandCursor)
+            title_btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; background: transparent; border: none; "
+                f"padding: 2px 0; font-size: 11px; font-weight: 500; color: {fg_main}; }}"
+                f"QPushButton:hover {{ color: #38BDF8; }}"
+            )
+            title_btn.clicked.connect(lambda _=False, key=k: self._toggle_hist_expand(key))
+            row.addWidget(title_btn, 1)
+            vlay.addLayout(row)
+
+            if is_exp and p_name and j_id:
+                act = QHBoxLayout()
+                act.setContentsMargins(26, 2, 0, 2)
+                act.setSpacing(8)
+                rbtn = QPushButton("Cetak Ulang")
+                rbtn.setFixedHeight(28)
+                rbtn.setCursor(Qt.PointingHandCursor)
+                rbtn.setStyleSheet(primary_style)
+                rbtn.clicked.connect(lambda _=False, pn=p_name, jid=j_id: self._queue_action(pn, jid, "restart"))
+
+                hbtn = QPushButton("Hapus")
+                hbtn.setFixedHeight(28)
+                hbtn.setCursor(Qt.PointingHandCursor)
+                hbtn.setStyleSheet(danger_style)
+                hbtn.clicked.connect(lambda _=False, key=k: (self._history_selected.add(key), self._delete_hist_selected()))
+
+                act.addWidget(rbtn)
+                act.addWidget(hbtn)
+                act.addStretch(1)
+                vlay.addLayout(act)
+
+            self.recent_jobs_box.addWidget(card)
+
+        # Navigasi halaman
+        nav = QHBoxLayout()
+        nav.setSpacing(10)
+        prev_b = QPushButton("< Sebelumnya")
+        prev_b.setFixedHeight(26)
+        prev_b.setCursor(Qt.PointingHandCursor)
+        prev_b.setStyleSheet(neutral_style)
+        prev_b.setEnabled(self._history_page > 1)
+        prev_b.clicked.connect(lambda: self._change_hist_page(-1))
+
+        page_lbl = QLabel(f"Hal. {self._history_page} / {total_pages}")
+        page_lbl.setStyleSheet(f"color: {fg_muted}; font-size: 11px; font-weight: 600;")
+
+        next_b = QPushButton("Berikutnya >")
+        next_b.setFixedHeight(26)
+        next_b.setCursor(Qt.PointingHandCursor)
+        next_b.setStyleSheet(neutral_style)
+        next_b.setEnabled(self._history_page < total_pages)
+        next_b.clicked.connect(lambda: self._change_hist_page(1))
+
+        nav.addStretch(1)
+        nav.addWidget(prev_b)
+        nav.addWidget(page_lbl)
+        nav.addWidget(next_b)
+        nav.addStretch(1)
+        self.recent_jobs_box.addLayout(nav)
+
 
     def _render_client_cards(self):
         _clear_layout(self.client_list_layout)
@@ -1454,44 +1734,3 @@ class LocalSendPage(QWidget):
     def _on_service_log(self, msg: str):
         self.log_emitted.emit(msg)
 
-    def _render_recent_jobs(self):
-        if not hasattr(self, "recent_jobs_box"):
-            return
-        while self.recent_jobs_box.count():
-            child = self.recent_jobs_box.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
-        if not self._recent_jobs:
-            empty = QFrame()
-            empty.setObjectName("Card")
-            el = QHBoxLayout(empty)
-            el.setContentsMargins(12, 8, 12, 8)
-            lbl = QLabel("Belum ada riwayat cetak terbaru.")
-            lbl.setObjectName("CardDesc")
-            el.addWidget(lbl)
-            self.recent_jobs_box.addWidget(empty)
-            return
-        for entry in self._recent_jobs[:5]:
-            card = QFrame()
-            card.setObjectName("Card")
-            row = QHBoxLayout(card)
-            row.setContentsMargins(12, 7, 10, 7)
-            row.setSpacing(8)
-            if isinstance(entry, dict):
-                txt = f"[{entry['time']}] {entry['doc']}  ?  {entry['printer']}"
-                p_name = entry["printer"]
-                j_id = entry["id"]
-            else:
-                txt = str(entry)
-                p_name, j_id = "", 0
-            lbl = QLabel(txt)
-            lbl.setObjectName("CardDesc")
-            lbl.setWordWrap(True)
-            row.addWidget(lbl, 1)
-            if p_name and j_id:
-                rbtn = QPushButton("Ulangi")
-                rbtn.setObjectName("IconBtn")
-                rbtn.setFixedHeight(24)
-                rbtn.clicked.connect(lambda _=False, pn=p_name, jid=j_id: self._queue_action(pn, jid, "restart"))
-                row.addWidget(rbtn, alignment=Qt.AlignVCenter)
-            self.recent_jobs_box.addWidget(card)
