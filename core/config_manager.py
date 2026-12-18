@@ -1,9 +1,11 @@
+import copy
 import json
 import os
 from datetime import datetime
 
-CONFIG_FILE = "config.json"
-VERSION_FILE = "version.json"
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 
 DEFAULT_CONFIG = {
     "first_run": True,
@@ -14,7 +16,7 @@ DEFAULT_CONFIG = {
     "ping_target": "1.1.1.1",
     "ping_interval_sec": 3,
     "branch_name": "KANTOR-UTAMA",
-    "speedtest_history": []
+    "speedtest_history": [],
 }
 
 
@@ -29,22 +31,24 @@ def load_version_info() -> dict:
         "app_name": "KLS (KangToa Lokal Server)",
         "version": "0.1.0-alpha",
         "repo": "dudungtoa/kangtoa-lokal-server",
-        "developer_url": "https://dudungtoa.github.io/my-cv/"
+        "developer_url": "https://dudungtoa.github.io/my-cv/",
     }
 
 
 def load_config() -> dict:
     if not os.path.exists(CONFIG_FILE):
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        save_config(cfg)
+        return cfg
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        merged = DEFAULT_CONFIG.copy()
-        merged.update(data)
+        merged = copy.deepcopy(DEFAULT_CONFIG)
+        if isinstance(data, dict):
+            merged.update(data)
         return merged
     except Exception:
-        return DEFAULT_CONFIG.copy()
+        return copy.deepcopy(DEFAULT_CONFIG)
 
 
 def save_config(config: dict) -> None:

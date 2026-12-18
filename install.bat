@@ -18,6 +18,11 @@ echo [2/4] Menginstal dependensi aplikasi...
 call venv\Scripts\activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+if %errorlevel% neq 0 (
+    echo [ERROR] Gagal menginstal dependensi Python. Periksa koneksi internet Anda.
+    pause
+    exit /b 1
+)
 
 echo [3/4] Membuat peluncur latar belakang (run_kls.bat)...
 (

@@ -2,18 +2,55 @@ import ctypes
 import os
 import sys
 from PySide6.QtCore import Qt, QRectF, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from core.config_manager import load_config, load_version_info, save_config
+from core.icon_helper import ensure_transparent_icons
 from core.ping_monitor import PingWorker
+from core.single_instance import SingleInstanceGuard
 from core.updater import UpdateChecker
 from ui.help_drawer import OnboardingDialog
 from ui.main_window import MainWindow
 from ui.pill_window import PillWindow
+from ui.toast import show_toast
 
 APP_DISPLAY_NAME = "KLS - KangToa Lokal Server"
 APP_USER_MODEL_ID = "KangToa.KLS.LokalServer.v02"
+
+
+def _bring_window_to_front(win):
+    """Memastikan jendela benar-benar muncul di depan layar (termasuk di Windows)."""
+    screen = QGuiApplication.primaryScreen()
+    if screen:
+        geo = screen.availableGeometry()
+        x = max(geo.left(), min(win.x(), geo.right() - win.width()))
+        y = max(geo.top(), min(win.y(), geo.bottom() - win.height()))
+        if x != win.x() or y != win.y():
+            win.move(x, y)
+
+    win.setWindowState((win.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+    win.showNormal()
+    win.show()
+    win.raise_()
+    win.activateWindow()
+
+    if os.name == "nt":
+        try:
+            hwnd = int(win.winId())
+            user32 = ctypes.windll.user32
+            SW_RESTORE = 9
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
 
 
 def _build_logo_pixmap(size: int) -> QPixmap:
@@ -65,12 +102,20 @@ def run_gui():
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_DISPLAY_NAME)
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
+
+    single_instance = SingleInstanceGuard(parent=app)
+    wait_sec = 4.0 if "--relaunch" in sys.argv else 0.0
+    if not single_instance.acquire(wait_for_release_sec=wait_sec, message="SHOW_NORMAL"):
+        # Instance KLS lain sudah aktif dan baru saja menerima perintah tampilkan Mode Normal
+        sys.exit(0)
+
     app_icon = get_app_icon()
     app.setWindowIcon(app_icon)
 
     config = load_config()
     version_info = load_version_info()
     current_theme = config.get("theme", "dark")
+    theme_state = {"theme": current_theme}
 
     main_win = MainWindow(
         version_info,
@@ -91,6 +136,7 @@ def run_gui():
         save_config(cfg)
 
     def on_theme_changed(new_theme: str):
+        theme_state["theme"] = new_theme
         pill_win.apply_theme(new_theme)
         update_config_values({"theme": new_theme})
 
@@ -110,9 +156,25 @@ def run_gui():
         pill_win.hide()
         if tab_index is not None:
             main_win.switch_tab(tab_index)
-        main_win.show()
-        main_win.raise_()
-        main_win.activateWindow()
+        _bring_window_to_front(main_win)
+
+    def on_second_instance_activated(_cmd: str):
+        was_hidden = (not main_win.isVisible()) or main_win.isMinimized() or pill_win.isVisible()
+        to_normal_mode(None)
+        if was_hidden:
+            msg = "KLS sedang aktif di latar belakang. Membuka kembali jendela Mode Normal."
+        else:
+            msg = "KLS sudah berjalan di perangkat ini. Menampilkan jendela yang aktif."
+        main_win.append_log(f"[SingleInstance] {msg}")
+        show_toast(
+            "KLS Sedang Berjalan",
+            msg,
+            accent="#2AABEE",
+            theme=theme_state["theme"],
+            duration_ms=5000,
+        )
+
+    single_instance.activation_requested.connect(on_second_instance_activated)
 
     main_win.minimize_pill_requested.connect(to_pill_mode)
     pill_win.expand_requested.connect(lambda: to_normal_mode(None))
@@ -137,14 +199,22 @@ def run_gui():
         target=config.get("ping_target", "1.1.1.1"),
         interval=config.get("ping_interval_sec", 3),
     )
+    updater = UpdateChecker(version_info)
+    cleanup_state = {"done": False}
 
     def cleanup_all():
+        if cleanup_state["done"]:
+            return
+        cleanup_state["done"] = True
+        single_instance.release()
         ping_worker.stop()
+        if updater.isRunning():
+            updater.wait(1500)
         main_win.stop_background_services()
+        tray.hide()
 
     def quit_app():
         cleanup_all()
-        tray.hide()
         app.quit()
 
     def relaunch_as_admin():
@@ -158,7 +228,7 @@ def run_gui():
             if os.path.exists(pyw):
                 py_exec = pyw
         ret = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", py_exec, f'"{script}"', work_dir, 1
+            None, "runas", py_exec, f'"{script}" --relaunch', work_dir, 1
         )
         if ret > 32:
             quit_app()
@@ -199,7 +269,8 @@ def run_gui():
         OnboardingDialog(theme=current_theme, parent=main_win).exec()
         update_config_values({"first_run": False})
 
-    updater = UpdateChecker(version_info)
+    main_win.show_whats_new_if_needed()
+
     updater.update_available.connect(main_win.prompt_update)
     QTimer.singleShot(3000, updater.start)
 
@@ -207,6 +278,10 @@ def run_gui():
 
 
 if __name__ == "__main__":
+    try:
+        ensure_transparent_icons()
+    except Exception:
+        pass
     if "--bridge" in sys.argv:
         print("Mode VPS Bridge akan tersedia pada Fase 4.")
     else:

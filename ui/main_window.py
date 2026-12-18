@@ -163,9 +163,8 @@ class MainWindow(QWidget):
             self.move(initial_pos[0], initial_pos[1])
 
         self.append_log("Aplikasi KLS berhasil dijalankan.")
-        self._maybe_show_whats_new()
 
-    def _maybe_show_whats_new(self):
+    def show_whats_new_if_needed(self):
         current_ver = str(self.version_info.get("version", "")).strip()
         last_seen = str(self._config.get("last_seen_version", "")).strip()
         if current_ver and current_ver != last_seen:

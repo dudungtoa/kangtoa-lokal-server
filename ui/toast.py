@@ -103,7 +103,7 @@ class ToastNotification(QWidget):
         t_lbl = QLabel(title)
         t_lbl.setStyleSheet(f"color: {fg}; font-size: 12px; font-weight: 700; border: none; background: transparent;")
 
-        close_btn = QPushButton("?")
+        close_btn = QPushButton("✕")
         close_btn.setFixedSize(20, 20)
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.setStyleSheet(

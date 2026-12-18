@@ -1,6 +1,6 @@
 import os
 import re
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -370,12 +370,16 @@ class AboutDialog(QDialog):
         self.copy_btn.setText(tr("donate_copied", self._lang))
 
     def _check_update(self):
+        if self._checker and self._checker.isRunning():
+            return
         self.upd_btn.setEnabled(False)
         self.status_lbl.setText(
             "Checking GitHub..." if self._lang == "en" else "Memeriksa GitHub..."
         )
         self._checker = UpdateChecker(self.version_info)
         self._checker.update_available.connect(self._on_update_found)
+        self._checker.up_to_date.connect(self._on_up_to_date)
+        self._checker.check_failed.connect(self._on_check_failed)
         self._checker.finished.connect(self._on_check_done)
         self._checker.start()
 
@@ -383,14 +387,27 @@ class AboutDialog(QDialog):
         self.status_lbl.setText(f"Update available: v{info.get('version')}")
         self.update_found.emit(info)
 
+    def _on_up_to_date(self, _ver: str):
+        self.status_lbl.setText(
+            "You are using the latest version."
+            if self._lang == "en"
+            else "Anda sudah memakai versi terbaru."
+        )
+
+    def _on_check_failed(self, err: str):
+        self.status_lbl.setText(
+            f"Update check failed: {err}"
+            if self._lang == "en"
+            else f"Gagal memeriksa pembaruan: {err}"
+        )
+
     def _on_check_done(self):
         self.upd_btn.setEnabled(True)
-        if not self.status_lbl.text().startswith("Update"):
-            self.status_lbl.setText(
-                "You are using the latest version."
-                if self._lang == "en"
-                else "Anda sudah memakai versi terbaru."
-            )
+
+    def done(self, result: int):
+        if self._checker and self._checker.isRunning():
+            self._checker.wait(1500)
+        super().done(result)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -427,7 +444,7 @@ class WhatsNewDialog(QDialog):
         title_txt = f"What's New in v{ver}" if self._lang == "en" else f"Apa yang Baru di v{ver}"
         title = QLabel(title_txt)
         title.setObjectName("TitleLabel")
-        close_btn = QPushButton("?")
+        close_btn = QPushButton("✕")
         close_btn.setObjectName("IconBtn")
         close_btn.setFixedSize(26, 26)
         close_btn.clicked.connect(self.accept)
@@ -478,12 +495,24 @@ class WhatsNewDialog(QDialog):
         self._drag_offset = None
 
 
+class _FetchTagsWorker(QThread):
+    done = Signal(list)
+
+    def __init__(self, repo: str):
+        super().__init__()
+        self.repo = repo
+
+    def run(self):
+        self.done.emit(fetch_available_versions(self.repo))
+
+
 class VersionSwitchDialog(QDialog):
     def __init__(self, version_info: dict, theme: str = "dark", lang: str = "id", parent=None):
         super().__init__(parent)
         self._lang = "en" if str(lang).lower().startswith("en") else "id"
         self._repo = (version_info or {}).get("repo", "dudungtoa/kangtoa-lokal-server")
         self._drag_offset = None
+        self._tags_worker = None
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedWidth(360)
@@ -501,7 +530,7 @@ class VersionSwitchDialog(QDialog):
         hdr = QHBoxLayout()
         title = QLabel("Switch / Downgrade Version" if self._lang == "en" else "Pilih Versi / Downgrade")
         title.setObjectName("TitleLabel")
-        close_btn = QPushButton("?")
+        close_btn = QPushButton("✕")
         close_btn.setObjectName("IconBtn")
         close_btn.setFixedSize(26, 26)
         close_btn.clicked.connect(self.reject)
@@ -519,18 +548,8 @@ class VersionSwitchDialog(QDialog):
         layout.addWidget(desc)
 
         self.combo = QComboBox()
-        tags = fetch_available_versions(self._repo)
-        if tags:
-            for t in tags:
-                if t.endswith("-stable"):
-                    label = t[:-7] + " (stabil)"
-                elif t.endswith("-beta-stable"):
-                    label = t[:-7] + " (stabil)"
-                else:
-                    label = t
-                self.combo.addItem(label, t)
-        else:
-            self.combo.addItem("No Git tags found" if self._lang == "en" else "Belum ada Git Tag", "")
+        self.combo.addItem("Loading versions..." if self._lang == "en" else "Memuat daftar versi...", "")
+        self.combo.setEnabled(False)
         layout.addWidget(self.combo)
 
         btn_row = QHBoxLayout()
@@ -540,13 +559,40 @@ class VersionSwitchDialog(QDialog):
 
         self.apply_btn = QPushButton("Switch Version" if self._lang == "en" else "Pindah Versi")
         self.apply_btn.setObjectName("PrimaryBtn")
-        self.apply_btn.setEnabled(bool(tags))
+        self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply_switch)
 
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(self.apply_btn, 1)
         layout.addLayout(btn_row)
         root.addWidget(box)
+
+        self._tags_worker = _FetchTagsWorker(self._repo)
+        self._tags_worker.done.connect(self._on_tags_loaded)
+        self._tags_worker.start()
+
+    def _on_tags_loaded(self, tags: list):
+        self.combo.clear()
+        if tags:
+            for t in tags:
+                if t.endswith("-beta-stable"):
+                    label = t[:-12] + " (beta stabil)"
+                elif t.endswith("-stable"):
+                    label = t[:-7] + " (stabil)"
+                else:
+                    label = t
+                self.combo.addItem(label, t)
+            self.combo.setEnabled(True)
+            self.apply_btn.setEnabled(True)
+        else:
+            self.combo.addItem("No Git tags found" if self._lang == "en" else "Belum ada Git Tag", "")
+            self.combo.setEnabled(False)
+            self.apply_btn.setEnabled(False)
+
+    def done(self, result: int):
+        if self._tags_worker and self._tags_worker.isRunning():
+            self._tags_worker.wait(1500)
+        super().done(result)
 
     def _apply_switch(self):
         target = str(self.combo.currentData() or "").strip()

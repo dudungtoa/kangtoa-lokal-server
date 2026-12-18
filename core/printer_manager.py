@@ -203,11 +203,19 @@ def detect_physical_printers() -> list:
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "$pnp = Get-PnpDevice -Class Printer -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.InstanceId -like 'USBPRINT*' }; "
-        "$activeNames = @($pnp | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
+        "$pnpOk = $false; "
+        "$activeNames = @(); "
+        "try { "
+        "$allUsb = @(Get-PnpDevice -Class Printer -ErrorAction Stop | Where-Object { $_.InstanceId -like 'USBPRINT*' }); "
+        "$pnpOk = $true; "
+        "$activeNames = @($allUsb | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
+        "} catch { $pnpOk = $false }; "
         "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, "
-        "@{Name='PhysOnline';Expression={ $n=$_.Name.ToLower(); [bool]($activeNames | Where-Object { $_ -like \"*$n*\" -or $n -like \"*$_*\" }) }} | "
-        "ConvertTo-Json -Compress"
+        "@{Name='PhysOnline';Expression={ "
+        "$p = [string]$_.PortName; "
+        "if (-not $pnpOk -or ($p -notlike 'USB*' -and $p -notlike 'DOT4*')) { $true } "
+        "else { $n=$_.Name.ToLower(); [bool]($activeNames | Where-Object { $_ -like \"*$n*\" -or $n -like \"*$_*\" }) } "
+        "}} | ConvertTo-Json -Compress"
     )
     try:
         res = _run_cmd(
@@ -716,18 +724,6 @@ class PrinterClientListener(QThread):
             sock.close()
 
 
-if __name__ == "__main__":
-    print(f"Hak Akses Admin : {is_admin()}")
-    print(f"IP Lokal        : {get_local_ip()}")
-    printers = detect_physical_printers()
-    print(f"Printer Fisik   : {len(printers)} ditemukan (urut abjad)")
-    for p in printers:
-        jobs = get_print_jobs(p["name"])
-        print(
-            f"  - {p['name']} | Port: {p['port']} | Share: {p['share_name']} "
-            f"| Shared: {p['shared']} | Antrian: {len(jobs)} job"
-        )
-
 def detect_connected_network_printers() -> list:
     """Mengembalikan daftar printer jaringan (shared/connection) yang sudah terpasang di Windows Client."""
     if not is_windows():
@@ -735,7 +731,7 @@ def detect_connected_network_printers() -> list:
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "Get-Printer | Where-Object { $_.Type -eq 'Connection' -or $_.Name -like '\\*' -or $_.Name -like '* on *' } | "
+        "Get-Printer | Where-Object { $_.Type -eq 'Connection' -or $_.Name -like '\\\\*' -or $_.Name -like '* on *' } | "
         "Select-Object Name, PortName, Shared, DriverName | ConvertTo-Json -Compress"
     )
     try:
@@ -785,7 +781,6 @@ def disconnect_shared_printer(printer_name_or_unc: str) -> dict:
 
 def format_kls_share_name(printer_name: str, branch: str = "") -> str:
     """Membentuk Share Name ringkas baku: KLS-[Printer]-[Cabang] (maks 32 karakter)."""
-    import re
     clean_p = re.sub(r"[^A-Za-z0-9]+", "-", str(printer_name or "Printer")).strip("-")
     clean_p = clean_p[:16].strip("-")
     clean_b = re.sub(r"[^A-Za-z0-9]+", "-", str(branch or "")).strip("-")
@@ -793,3 +788,16 @@ def format_kls_share_name(printer_name: str, branch: str = "") -> str:
     if clean_b:
         return f"KLS-{clean_p}-{clean_b}"
     return f"KLS-{clean_p}"
+
+
+if __name__ == "__main__":
+    print(f"Hak Akses Admin : {is_admin()}")
+    print(f"IP Lokal        : {get_local_ip()}")
+    printers = detect_physical_printers()
+    print(f"Printer Fisik   : {len(printers)} ditemukan (urut abjad)")
+    for p in printers:
+        jobs = get_print_jobs(p["name"])
+        print(
+            f"  - {p['name']} | Port: {p['port']} | Share: {p['share_name']} "
+            f"| Shared: {p['shared']} | Antrian: {len(jobs)} job"
+        )

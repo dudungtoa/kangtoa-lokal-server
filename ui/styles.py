@@ -1,24 +1,24 @@
 DARK_THEME_QSS = """
 QWidget {
     font-family: 'Segoe UI', 'Inter', sans-serif;
-    color: rgba(241, 245, 249, 0.86);
+    color: #F1F5F9;
 }
 
 QFrame#MainContainer {
-    background-color: #0E1621;
-    border: 1px solid #243447;
+    background-color: rgba(14, 22, 33, 0.84);
+    border: 1px solid rgba(56, 189, 248, 0.25);
     border-radius: 18px;
 }
 
 QFrame#PillContainer {
-    background-color: #17212B;
+    background-color: rgba(23, 33, 43, 0.90);
     border: 1px solid #2B3B4E;
     border-radius: 22px;
 }
 
 QFrame#Card {
-    background-color: #17212B;
-    border: 1px solid #22303F;
+    background-color: rgba(23, 33, 43, 0.78);
+    border: 1px solid rgba(34, 48, 63, 0.90);
     border-radius: 14px;
 }
 
@@ -221,24 +221,24 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 LIGHT_THEME_QSS = """
 QWidget {
     font-family: 'Segoe UI', 'Inter', sans-serif;
-    color: rgba(15, 23, 42, 0.84);
+    color: #0F172A;
 }
 
 QFrame#MainContainer {
-    background-color: #F4F6F9;
-    border: 1px solid #CBD5E1;
+    background-color: rgba(244, 246, 249, 0.86);
+    border: 1px solid rgba(203, 213, 225, 0.90);
     border-radius: 18px;
 }
 
 QFrame#PillContainer {
-    background-color: #FFFFFF;
+    background-color: rgba(255, 255, 255, 0.92);
     border: 1px solid #CBD5E1;
     border-radius: 22px;
 }
 
 QFrame#Card {
-    background-color: #FFFFFF;
-    border: 1px solid #E2E8F0;
+    background-color: rgba(255, 255, 255, 0.82);
+    border: 1px solid rgba(226, 232, 240, 0.95);
     border-radius: 14px;
 }
 

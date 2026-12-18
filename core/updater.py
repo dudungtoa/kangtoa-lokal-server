@@ -6,15 +6,30 @@ import tempfile
 import requests
 from PySide6.QtCore import QThread, Signal
 
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _resolve_pythonw(app_dir: str) -> str:
+    py_exec = os.path.join(app_dir, "venv", "Scripts", "pythonw.exe")
+    if os.path.exists(py_exec):
+        return py_exec
+    exe = sys.executable
+    if exe.lower().endswith("python.exe"):
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(pyw):
+            return pyw
+    return exe
+
 
 def parse_version(ver_str: str) -> tuple:
-    clean = ver_str.strip().lstrip("vV")
+    clean = str(ver_str or "").strip().lstrip("vV")
     parts = clean.split("-", 1)
     nums = [int(x) for x in re.findall(r"\d+", parts[0])]
     while len(nums) < 3:
         nums.append(0)
 
     stage_rank = 4
+    pre_num = 0
     if len(parts) > 1:
         tag = parts[1].lower()
         if "alpha" in tag:
@@ -23,8 +38,11 @@ def parse_version(ver_str: str) -> tuple:
             stage_rank = 2
         elif "rc" in tag:
             stage_rank = 3
+        pre_nums = re.findall(r"\d+", tag)
+        if pre_nums:
+            pre_num = int(pre_nums[0])
 
-    return (nums[0], nums[1], nums[2], stage_rank)
+    return (nums[0], nums[1], nums[2], stage_rank, pre_num)
 
 
 class UpdateChecker(QThread):
@@ -67,7 +85,11 @@ class UpdateChecker(QThread):
                     if ver:
                         remote_data = {
                             "version": ver,
-                            "release_notes": data.get("release_notes", "Pembaruan versi terbaru tersedia di GitHub."),
+                            "release_notes": (
+                                data.get("changelog")
+                                or data.get("release_notes")
+                                or "Pembaruan versi terbaru tersedia di GitHub."
+                            ),
                             "url": f"https://github.com/{self.repo}",
                             "repo": self.repo,
                         }
@@ -86,11 +108,9 @@ class UpdateChecker(QThread):
 
 
 def run_auto_update_script(repo: str):
-    app_dir = os.path.abspath(os.getcwd())
+    app_dir = BASE_DIR
     bat_path = os.path.join(app_dir, "apply_update.bat")
-    py_exec = os.path.join(app_dir, "venv", "Scripts", "pythonw.exe")
-    if not os.path.exists(py_exec):
-        py_exec = sys.executable
+    py_exec = _resolve_pythonw(app_dir)
 
     pip_exec = os.path.join(app_dir, "venv", "Scripts", "pip.exe")
     pip_cmd = f'"{pip_exec}" install -r requirements.txt --quiet' if os.path.exists(pip_exec) else "pip install -r requirements.txt --quiet"
@@ -116,18 +136,22 @@ echo Memperbarui dependensi...
 {pip_cmd}
 
 echo Menjalankan ulang KLS...
-start "" "{py_exec}" main.py
+start "" "{py_exec}" main.py --relaunch
 (goto) 2>nul & del "%~f0"
 """
 
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write(script_content)
 
-    subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=app_dir, creationflags=0x08000000)
+    subprocess.Popen(
+        ["cmd.exe", "/c", bat_path],
+        cwd=app_dir,
+        creationflags=0x08000000 if os.name == "nt" else 0,
+    )
 
 
 def run_uninstall_script():
-    app_dir = os.path.abspath(os.getcwd())
+    app_dir = BASE_DIR
     temp_dir = tempfile.gettempdir()
     bat_path = os.path.join(temp_dir, "kls_uninstall.bat")
 
@@ -147,14 +171,19 @@ if exist "{app_dir}" (
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write(script_content)
 
-    subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=temp_dir, creationflags=0x08000000)
+    subprocess.Popen(
+        ["cmd.exe", "/c", bat_path],
+        cwd=temp_dir,
+        creationflags=0x08000000 if os.name == "nt" else 0,
+    )
+
 
 def fetch_available_versions(repo: str = "dudungtoa/kangtoa-lokal-server") -> list:
     """Mengambil daftar Git Tags dari repositori GitHub (terbaru di atas)."""
-    import requests
     url = f"https://api.github.com/repos/{repo}/tags"
+    headers = {"User-Agent": "KLS-AutoUpdater/1.0"}
     try:
-        resp = requests.get(url, timeout=8)
+        resp = requests.get(url, headers=headers, timeout=8)
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, list):
@@ -166,25 +195,27 @@ def fetch_available_versions(repo: str = "dudungtoa/kangtoa-lokal-server") -> li
 
 def run_version_switch_script(target_tag: str, repo: str = "dudungtoa/kangtoa-lokal-server"):
     """Membuat dan menjalankan skrip batch sementara untuk pindah/downgrade ke tag GitHub tertentu."""
-    import os
-    import subprocess
-    import sys
-    import tempfile
-
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    python_exe = sys.executable
     safe_tag = "".join(c for c in str(target_tag) if c.isalnum() or c in ".-_")
-
     if not safe_tag:
         return
 
+    py_exec = _resolve_pythonw(BASE_DIR)
+    zip_url = f"https://github.com/{repo}/archive/refs/tags/{safe_tag}.zip"
+    pip_exec = os.path.join(BASE_DIR, "venv", "Scripts", "pip.exe")
+    pip_cmd = f'"{pip_exec}" install -r requirements.txt --quiet' if os.path.exists(pip_exec) else "pip install -r requirements.txt --quiet"
+
     bat_content = f"""@echo off
-cd /d "{base_dir}"
+cd /d "{BASE_DIR}"
 timeout /t 2 /nobreak >nul
-git fetch --tags origin
-git checkout {safe_tag}
-start "" "{python_exe}" "{os.path.join(base_dir, 'main.py')}"
-del "%~f0"
+if exist ".git" (
+    git fetch --tags origin
+    git checkout -f {safe_tag}
+) else (
+    powershell -NoProfile -Command "Invoke-WebRequest -Uri '{zip_url}' -OutFile 'switch_pkg.zip'; Expand-Archive -Path 'switch_pkg.zip' -DestinationPath 'switch_tmp' -Force; $sub = Get-ChildItem 'switch_tmp' -Directory | Select-Object -First 1; if ($sub) {{ Copy-Item -Path ($sub.FullName + '\\*') -Destination '.' -Recurse -Force }}; Remove-Item 'switch_pkg.zip' -Force; Remove-Item 'switch_tmp' -Recurse -Force"
+)
+{pip_cmd}
+start "" "{py_exec}" "{os.path.join(BASE_DIR, 'main.py')}" --relaunch
+(goto) 2>nul & del "%~f0"
 """
     bat_path = os.path.join(tempfile.gettempdir(), "kls_switch_version.bat")
     with open(bat_path, "w", encoding="utf-8") as f:

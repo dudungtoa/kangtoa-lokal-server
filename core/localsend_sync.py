@@ -633,13 +633,17 @@ class LocalSendService(QObject):
             self._pending.pop(session_id, None)
 
     def _create_session(self, session_id: str, sender_alias: str, files: dict, tokens: dict):
+        now = time.time()
         with self._lock:
+            stale = [sid for sid, s in self._sessions.items() if now - s.get("ts", 0) > 7200]
+            for sid in stale:
+                del self._sessions[sid]
             self._sessions[session_id] = {
                 "sender_alias": sender_alias,
                 "files": files,
                 "tokens": tokens,
                 "cancelled": False,
-                "ts": time.time(),
+                "ts": now,
             }
 
     def _get_session(self, session_id: str):
@@ -662,7 +666,7 @@ class LocalSendService(QObject):
             return
         peer_port = int(data.get("port") or LOCALSEND_PORT)
         peer_proto = str(data.get("protocol") or "http").lower()
-        if peer_proto not in ("http",):
+        if peer_proto not in ("http", "https"):
             peer_proto = "http"
 
         with self._lock:
