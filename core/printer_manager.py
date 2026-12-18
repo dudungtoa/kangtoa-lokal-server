@@ -203,7 +203,7 @@ def detect_physical_printers() -> list:
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "$pnp = Get-PnpDevice -Class Printer,PrintQueue -ErrorAction SilentlyContinue; "
+        "$pnp = Get-PnpDevice -Class Printer -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.InstanceId -like 'USBPRINT*' }; "
         "$activeNames = @($pnp | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
         "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, "
         "@{Name='PhysOnline';Expression={ $n=$_.Name.ToLower(); [bool]($activeNames | Where-Object { $_ -like \"*$n*\" -or $n -like \"*$_*\" }) }} | "
@@ -539,7 +539,7 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
         res, elapsed = _run_timed([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
             f"Add-Printer -ConnectionName '{_ps_quote(unc_path)}'",
-        ], timeout=30)
+        ], timeout=60)
         if res.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
             msg = f"Berhasil terhubung ke printer {unc_path} ({total_elapsed} dtk)."
@@ -555,7 +555,7 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
     try:
         fallback, elapsed = _run_timed(
             ["rundll32", "printui.dll,PrintUIEntry", "/in", f"/n{unc_path}"],
-            timeout=30,
+            timeout=60,
         )
         if fallback.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
@@ -727,3 +727,69 @@ if __name__ == "__main__":
             f"  - {p['name']} | Port: {p['port']} | Share: {p['share_name']} "
             f"| Shared: {p['shared']} | Antrian: {len(jobs)} job"
         )
+
+def detect_connected_network_printers() -> list:
+    """Mengembalikan daftar printer jaringan (shared/connection) yang sudah terpasang di Windows Client."""
+    if not is_windows():
+        return []
+
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-Printer | Where-Object { $_.Type -eq 'Connection' -or $_.Name -like '\\*' -or $_.Name -like '* on *' } | "
+        "Select-Object Name, PortName, Shared, DriverName | ConvertTo-Json -Compress"
+    )
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=15,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        data = json.loads(res.stdout.strip())
+        if isinstance(data, dict):
+            data = [data]
+        return [
+            {
+                "name": str(item.get("Name") or "").strip(),
+                "port": str(item.get("PortName") or "").strip(),
+            }
+            for item in data
+            if item.get("Name")
+        ]
+    except Exception:
+        return []
+
+
+def disconnect_shared_printer(printer_name_or_unc: str) -> dict:
+    """Memutus koneksi printer jaringan yang sudah terpasang di Windows Client."""
+    if not is_windows():
+        return {"ok": False, "msg": "Hanya berjalan di Windows."}
+
+    target = str(printer_name_or_unc or "").strip()
+    if not target:
+        return {"ok": False, "msg": "Nama printer tujuan kosong."}
+
+    ps_target = _ps_quote(target)
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", f"Remove-Printer -Name '{ps_target}' -ErrorAction Stop"],
+            timeout=25,
+        )
+        if res.returncode == 0:
+            return {"ok": True, "msg": f"Koneksi ke '{target}' berhasil diputuskan."}
+        err = (res.stderr or res.stdout).strip()
+        return {"ok": False, "msg": f"Gagal memutus '{target}': {err}"}
+    except Exception as e:
+        return {"ok": False, "msg": f"Error memutus '{target}': {e}"}
+
+
+def format_kls_share_name(printer_name: str, branch: str = "") -> str:
+    """Membentuk Share Name ringkas baku: KLS-[Printer]-[Cabang] (maks 32 karakter)."""
+    import re
+    clean_p = re.sub(r"[^A-Za-z0-9]+", "-", str(printer_name or "Printer")).strip("-")
+    clean_p = clean_p[:16].strip("-")
+    clean_b = re.sub(r"[^A-Za-z0-9]+", "-", str(branch or "")).strip("-")
+    clean_b = clean_b[:10].strip("-")
+    if clean_b:
+        return f"KLS-{clean_p}-{clean_b}"
+    return f"KLS-{clean_p}"

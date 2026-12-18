@@ -46,7 +46,7 @@ HELP_CONTENT = {
             "4. Di bagian Antrian Cetak (Print Queue), Host berperan sebagai Superadmin dan bisa "
             "Jeda, Lanjut, Batal, atau Ulangi (Restart) dokumen dari perangkat mana pun.\n\n"
             "MODE CLIENT (Laptop lain di Wi-Fi yang sama):\n"
-            "1. Tunggu nama Host muncul di bagian bawah, lalu klik 'Sambung' satu kali.\n"
+            "1. Tunggu nama Host muncul di bagian bawah, lalu klik 'Sambung' satu kali.\n\nTIPS PENTING SAAT CETAK DARI BROWSER (Chrome / Edge):\n1. Tekan Ctrl + P pada halaman yang ingin dicetak.\n2. Pada kolom Destination, jika printer KLS belum muncul di daftar awal, klik 'See more...' (Lihat selengkapnya).\n3. Pilih printer yang berawalan 'KLS-' dan memuat IP Host (contoh: KLS-... on 192.168.1.8).\n4. Langkah ini hanya perlu dilakukan 1 kali saja; selanjutnya browser akan mengingatnya.\n"
             "2. Untuk panduan memilih printer saat mencetak dari Browser, Word/Excel, atau aplikasi label, "
             "klik tombol 'Panduan Cetak Client' di tab Printer."
         ),

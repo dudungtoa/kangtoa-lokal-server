@@ -19,8 +19,10 @@ from core.printer_manager import (
     PrinterHostBroadcaster,
     connect_shared_printer,
     control_print_job,
+    detect_connected_network_printers,
     detect_physical_printers,
     disable_host_sharing,
+    disconnect_shared_printer,
     enable_host_sharing,
     get_local_ip,
     get_print_jobs,
@@ -52,7 +54,8 @@ def _badge_style(color: str, theme: str) -> str:
     bg = "#F8FAFC" if theme == "light" else "#0E1621"
     return (
         f"background-color: {bg}; color: {color}; border: 1px solid {color}; "
-        "border-radius: 7px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+        "border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700; "
+        "max-height: 20px; min-height: 20px;"
     )
 
 
@@ -134,6 +137,18 @@ class ConnectPrinterWorker(QThread):
         )
         self.done.emit(res)
 
+
+
+
+class DisconnectPrinterWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, target_name: str):
+        super().__init__()
+        self.target_name = target_name
+
+    def run(self):
+        self.done.emit(disconnect_shared_printer(self.target_name))
 
 class QueuePollWorker(QThread):
     done = Signal(dict)
@@ -251,6 +266,9 @@ class PrinterPage(QWidget):
         self._device_name = (device_name or socket.gethostname()).strip()
         self._local_printers = []
         self._remote_hosts = []
+        self._connected_net_printers = []
+        self._compact_mode = False
+        self._disconnect_worker = None
         self._local_queues = {}
         self._broadcaster = None
         self._listener = None
@@ -345,6 +363,12 @@ class PrinterPage(QWidget):
         )
         btn_row.addWidget(self.guide_client_btn)
 
+        self.compact_btn = QPushButton("Mode Ringkas")
+        self.compact_btn.setObjectName("IconBtn")
+        self.compact_btn.setCheckable(True)
+        self.compact_btn.clicked.connect(self._toggle_compact_mode)
+        btn_row.addWidget(self.compact_btn)
+
         if is_windows() and not is_admin():
             self.admin_btn = QPushButton("Admin")
             self.admin_btn.setObjectName("PrimaryBtn")
@@ -373,6 +397,7 @@ class PrinterPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.viewport().setObjectName("ScrollViewport")
         scroll.setStyleSheet(
@@ -461,8 +486,43 @@ class PrinterPage(QWidget):
         self._detect_worker.done.connect(self._on_printers_detected)
         self._detect_worker.start()
 
+    def _toggle_compact_mode(self):
+        self._compact_mode = self.compact_btn.isChecked()
+        self.compact_btn.setText("Mode Normal" if self._compact_mode else "Mode Ringkas")
+        self._render_host_cards()
+        self._render_client_cards()
+
+    def _find_connected_match(self, host_ip: str, share_name: str, printer_name: str) -> str:
+        unc_target = f"\\\\{host_ip}\\{share_name}".lower()
+        name_low = (printer_name or "").lower()
+        for item in self._connected_net_printers:
+            cname = str(item.get("name") or "")
+            clow = cname.lower()
+            if unc_target in clow or (host_ip in clow and name_low and name_low in clow):
+                return cname
+        return ""
+
+    def _disconnect_host(self, matched_name: str):
+        self._busy = True
+        self._busy_target = ("disconnect", matched_name)
+        self.action_status.setText(f"Memutus koneksi dari {matched_name}...")
+        self._render_client_cards()
+        self._disconnect_worker = DisconnectPrinterWorker(matched_name)
+        self._disconnect_worker.done.connect(self._on_disconnect_done)
+        self._disconnect_worker.start()
+
+    def _on_disconnect_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        msg = result.get("msg") or "Proses putus koneksi selesai."
+        self.action_status.setText(msg)
+        self.log_emitted.emit(msg)
+        self._connected_net_printers = detect_connected_network_printers()
+        self._render_client_cards()
+
     def _on_printers_detected(self, printers: list):
         self._local_printers = printers
+        self._connected_net_printers = detect_connected_network_printers()
         self.scan_btn.setEnabled(not self._busy)
         self.scan_btn.setText(tr("printer_scan", self._lang))
 
@@ -555,19 +615,21 @@ class PrinterPage(QWidget):
             card = QFrame()
             card.setObjectName("Card")
             row = QHBoxLayout(card)
-            row.setContentsMargins(12, 9, 10, 9)
+            v_pad = 5 if self._compact_mode else 9
+            row.setContentsMargins(12, v_pad, 10, v_pad)
             row.setSpacing(6)
 
             info = QVBoxLayout()
-            info.setSpacing(2)
+            info.setSpacing(1 if self._compact_mode else 2)
             t = QLabel(p["name"])
             t.setObjectName("CardTitle")
             t.setWordWrap(True)
-            d = QLabel(f"Port: {p['port']} • Share: {p['share_name']}")
-            d.setObjectName("CardDesc")
-            d.setWordWrap(True)
             info.addWidget(t)
-            info.addWidget(d)
+            if not self._compact_mode:
+                d = QLabel(f"Port: {p['port']} • Share: {p['share_name']}")
+                d.setObjectName("CardDesc")
+                d.setWordWrap(True)
+                info.addWidget(d)
 
             is_shared = bool(p.get("shared"))
             hw_state = str(p.get("hw_state") or "ready").lower()
@@ -735,31 +797,49 @@ class PrinterPage(QWidget):
                 card = QFrame()
                 card.setObjectName("Card")
                 row = QHBoxLayout(card)
-                row.setContentsMargins(12, 9, 10, 9)
+                v_pad = 5 if self._compact_mode else 9
+                row.setContentsMargins(12, v_pad, 10, v_pad)
                 row.setSpacing(8)
 
                 info = QVBoxLayout()
-                info.setSpacing(2)
+                info.setSpacing(1 if self._compact_mode else 2)
                 t = QLabel(p.get("name", p.get("share_name", "Printer")))
                 t.setObjectName("CardTitle")
                 t.setWordWrap(True)
-                d = QLabel(f"Host: {host['hostname']} ({host['ip']}) • {host['branch']}")
-                d.setObjectName("CardDesc")
-                d.setWordWrap(True)
                 info.addWidget(t)
-                info.addWidget(d)
+                if not self._compact_mode:
+                    d = QLabel(f"Host: {host['hostname']} ({host['ip']}) • {host['branch']}")
+                    d.setObjectName("CardDesc")
+                    d.setWordWrap(True)
+                    info.addWidget(d)
 
-                target_key = f"{host['ip']}|{p['share_name']}"
-                is_current = self._busy and self._busy_target == ("client", target_key)
-                btn = QPushButton("Menyambung..." if is_current else tr("printer_connect", self._lang))
-                btn.setObjectName("PrimaryBtn")
-                btn.setEnabled(not self._busy)
-                btn.clicked.connect(
-                    lambda _=False, ip=host["ip"], sn=p["share_name"]: self._connect_host(ip, sn)
+                matched_name = self._find_connected_match(
+                    host["ip"], p["share_name"], p.get("name", "")
                 )
-
                 row.addLayout(info, 1)
-                row.addWidget(btn)
+                if matched_name:
+                    conn_badge = QLabel("TERHUBUNG")
+                    conn_badge.setStyleSheet(_badge_style("#16A34A", self._theme))
+                    row.addWidget(conn_badge, alignment=Qt.AlignVCenter)
+
+                    disc_btn = QPushButton("Putuskan")
+                    disc_btn.setObjectName("IconBtn")
+                    disc_btn.setStyleSheet("color: #DC2626; font-weight: 700;")
+                    disc_btn.setEnabled(not self._busy)
+                    disc_btn.clicked.connect(
+                        lambda _=False, mn=matched_name: self._disconnect_host(mn)
+                    )
+                    row.addWidget(disc_btn, alignment=Qt.AlignVCenter)
+                else:
+                    target_key = f"{host['ip']}|{p['share_name']}"
+                    is_current = self._busy and self._busy_target == ("client", target_key)
+                    btn = QPushButton("Menyambung..." if is_current else tr("printer_connect", self._lang))
+                    btn.setObjectName("PrimaryBtn")
+                    btn.setEnabled(not self._busy)
+                    btn.clicked.connect(
+                        lambda _=False, ip=host["ip"], sn=p["share_name"]: self._connect_host(ip, sn)
+                    )
+                    row.addWidget(btn, alignment=Qt.AlignVCenter)
                 self.client_list_layout.addWidget(card)
 
     def _on_worker_progress(self, pct: int, stage: str, log_line: str):
@@ -876,6 +956,7 @@ class PrinterPage(QWidget):
             self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
             self.action_status.setText(last)
         self.scan_btn.setEnabled(True)
+        self._connected_net_printers = detect_connected_network_printers()
         self._render_host_cards()
         self._render_client_cards()
 
@@ -1028,6 +1109,7 @@ class LocalSendPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.viewport().setObjectName("ScrollViewport")
         scroll.setStyleSheet(

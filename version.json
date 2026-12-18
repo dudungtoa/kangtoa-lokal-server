@@ -1,5 +1,5 @@
 {
-  "version": "0.2.1-beta",
+  "version": "0.2.2-stable",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Pembaruan v0.2.1-beta: Notifikasi 'Apa yang Baru' pasca-update, deteksi status Printer READY/OFFLINE/ERROR secara real-time, Auto-Pause saat printer mati/USB lepas, serta opsi pilih versi/downgrade."
+  "changelog": "Rilis stabil v0.2.2-stable: Indikator TERHUBUNG dan tombol Putuskan di Mode Client, timeout koneksi 60 detik, akurasi deteksi USB fisik, Mode Ringkas satu baris tanpa scrollbar horizontal, panduan 'See more...' browser, format Share Name baku KLS-[Printer]-[Cabang], serta label versi (stabil) di menu Pilih Versi / Downgrade."
 }

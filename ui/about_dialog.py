@@ -522,7 +522,13 @@ class VersionSwitchDialog(QDialog):
         tags = fetch_available_versions(self._repo)
         if tags:
             for t in tags:
-                self.combo.addItem(t, t)
+                if t.endswith("-stable"):
+                    label = t[:-7] + " (stabil)"
+                elif t.endswith("-beta-stable"):
+                    label = t[:-7] + " (stabil)"
+                else:
+                    label = t
+                self.combo.addItem(label, t)
         else:
             self.combo.addItem("No Git tags found" if self._lang == "en" else "Belum ada Git Tag", "")
         layout.addWidget(self.combo)
