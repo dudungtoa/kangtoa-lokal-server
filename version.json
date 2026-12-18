@@ -1,5 +1,5 @@
 {
-  "version": "0.2.2-stable",
+  "version": "0.2.3-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis stabil v0.2.2-stable: Indikator TERHUBUNG dan tombol Putuskan di Mode Client, timeout koneksi 60 detik, akurasi deteksi USB fisik, Mode Ringkas satu baris tanpa scrollbar horizontal, panduan 'See more...' browser, format Share Name baku KLS-[Printer]-[Cabang], serta label versi (stabil) di menu Pilih Versi / Downgrade."
+  "changelog": "Pembaruan v0.2.3-beta: Aktifkan format Share Name baku KLS-[Printer]-[Cabang], timeout instalasi driver 120 detik + verifikasi ulang anti-error palsu, Toast Notification elegan di Host (Normal & Minimalis), animasi progress bar indeterminate + riwayat 5 job terakhir, serta pembersihan error SSLError LocalSend."
 }

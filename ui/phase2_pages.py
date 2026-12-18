@@ -29,7 +29,9 @@ from core.printer_manager import (
     is_admin,
     is_windows,
 )
+from datetime import datetime
 from ui.help_drawer import HelpDialog
+from ui.toast import show_toast
 from ui.styles import get_theme_qss
 
 
@@ -269,6 +271,8 @@ class PrinterPage(QWidget):
         self._connected_net_printers = []
         self._compact_mode = False
         self._disconnect_worker = None
+        self._seen_job_ids = set()
+        self._recent_jobs = []
         self._local_queues = {}
         self._broadcaster = None
         self._listener = None
@@ -512,6 +516,8 @@ class PrinterPage(QWidget):
         self._disconnect_worker.start()
 
     def _on_disconnect_done(self, result: dict):
+        if result.get("ok"):
+            show_toast("Koneksi Diputuskan", result.get("msg") or "Koneksi diputus.", accent="#F59E0B", theme=self._theme)
         self._busy = False
         self._busy_target = None
         msg = result.get("msg") or "Proses putus koneksi selesai."
@@ -568,6 +574,22 @@ class PrinterPage(QWidget):
         self._local_queues = queues or {}
         if self._broadcaster and self._broadcaster.isRunning():
             self._broadcaster.update_queues(self._local_queues)
+        for p_name, jobs in self._local_queues.items():
+            for j in (jobs or []):
+                j_key = (p_name, int(j.get("id") or 0))
+                if j_key not in self._seen_job_ids:
+                    self._seen_job_ids.add(j_key)
+                    doc = str(j.get("document") or "Dokumen")
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    self._recent_jobs.insert(0, f"[{ts}] {p_name} ? {doc}")
+                    self._recent_jobs = self._recent_jobs[:5]
+                    show_toast(
+                        "Job Cetak Masuk",
+                        f"{doc} -> {p_name}",
+                        accent="#38BDF8",
+                        theme=self._theme,
+                    )
+                    self.log_emitted.emit(f"Job masuk: {doc} pada {p_name}.")
         for p in self._local_printers:
             hw_state = str(p.get("hw_state") or "ready").lower()
             jobs = self._local_queues.get(p["name"]) or []
@@ -943,6 +965,10 @@ class PrinterPage(QWidget):
         self._connect_worker.start()
 
     def _on_connect_done(self, result: dict):
+        if result.get("ok"):
+            show_toast("Koneksi Printer", result.get("msg") or "Berhasil terhubung.", accent="#16A34A", theme=self._theme)
+        else:
+            show_toast("Koneksi Gagal", result.get("msg") or "Gagal terhubung.", accent="#DC2626", theme=self._theme)
         self._busy = False
         self._busy_target = None
         last = (result.get("logs") or ["Proses koneksi selesai."])[-1]

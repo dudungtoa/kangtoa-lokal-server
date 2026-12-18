@@ -662,7 +662,7 @@ class LocalSendService(QObject):
             return
         peer_port = int(data.get("port") or LOCALSEND_PORT)
         peer_proto = str(data.get("protocol") or "http").lower()
-        if peer_proto not in ("http", "https"):
+        if peer_proto not in ("http",):
             peer_proto = "http"
 
         with self._lock:

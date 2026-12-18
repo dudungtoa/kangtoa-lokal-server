@@ -539,7 +539,7 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
         res, elapsed = _run_timed([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
             f"Add-Printer -ConnectionName '{_ps_quote(unc_path)}'",
-        ], timeout=60)
+        ], timeout=120)
         if res.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
             msg = f"Berhasil terhubung ke printer {unc_path} ({total_elapsed} dtk)."
@@ -555,7 +555,7 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
     try:
         fallback, elapsed = _run_timed(
             ["rundll32", "printui.dll,PrintUIEntry", "/in", f"/n{unc_path}"],
-            timeout=60,
+            timeout=120,
         )
         if fallback.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
