@@ -4,10 +4,10 @@ from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QTextBrowser, QVBoxLayout
+    QComboBox, QMessageBox, QTextBrowser, QVBoxLayout
 )
 from core.i18n import tr
-from core.updater import UpdateChecker
+from core.updater import UpdateChecker, fetch_available_versions, run_version_switch_script
 from ui.styles import get_theme_qss
 from ui.widgets import LogoAvatar
 
@@ -349,12 +349,21 @@ class AboutDialog(QDialog):
         row2.addWidget(self.copy_btn)
         layout.addLayout(row2)
 
+        ver_btn = QPushButton("Switch / Downgrade Version" if self._lang == "en" else "Pilih Versi / Downgrade")
+        ver_btn.setObjectName("IconBtn")
+        ver_btn.clicked.connect(self._open_version_switcher)
+        layout.addWidget(ver_btn)
+
         self.status_lbl = QLabel("")
         self.status_lbl.setObjectName("SubtitleLabel")
         self.status_lbl.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.status_lbl)
 
         root.addWidget(box)
+
+    def _open_version_switcher(self):
+        dlg = VersionSwitchDialog(self.version_info, self._theme, self._lang, self)
+        dlg.exec()
 
     def _copy_repo(self):
         QApplication.clipboard().setText(GITHUB_URL)
@@ -382,6 +391,171 @@ class AboutDialog(QDialog):
                 if self._lang == "en"
                 else "Anda sudah memakai versi terbaru."
             )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+
+class WhatsNewDialog(QDialog):
+    def __init__(self, version_info: dict, theme: str = "dark", lang: str = "id", parent=None):
+        super().__init__(parent)
+        self._lang = "en" if str(lang).lower().startswith("en") else "id"
+        self._drag_offset = None
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedWidth(380)
+        self.setStyleSheet(get_theme_qss(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        box = QFrame()
+        box.setObjectName("MainContainer")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        ver = (version_info or {}).get("version", "0.2.1-beta")
+        title_txt = f"What's New in v{ver}" if self._lang == "en" else f"Apa yang Baru di v{ver}"
+        title = QLabel(title_txt)
+        title.setObjectName("TitleLabel")
+        close_btn = QPushButton("?")
+        close_btn.setObjectName("IconBtn")
+        close_btn.setFixedSize(26, 26)
+        close_btn.clicked.connect(self.accept)
+        hdr.addWidget(title, 1)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
+
+        sub = QLabel(
+            "KLS has been updated successfully! Here is what changed:"
+            if self._lang == "en"
+            else "KLS berhasil diperbarui! Berikut ringkasan fitur dan perubahan terbaru:"
+        )
+        sub.setObjectName("SubtitleLabel")
+        sub.setWordWrap(True)
+        layout.addWidget(sub)
+
+        notes = (version_info or {}).get("changelog") or (
+            "Bug fixes and performance improvements."
+            if self._lang == "en"
+            else "Perbaikan bug dan peningkatan performa sistem."
+        )
+        body_card = QFrame()
+        body_card.setObjectName("Card")
+        b_lay = QVBoxLayout(body_card)
+        b_lay.setContentsMargins(12, 10, 12, 10)
+        body_lbl = QLabel(notes)
+        body_lbl.setObjectName("BodyText")
+        body_lbl.setWordWrap(True)
+        b_lay.addWidget(body_lbl)
+        layout.addWidget(body_card)
+
+        ok_btn = QPushButton("Got it" if self._lang == "en" else "Mengerti")
+        ok_btn.setObjectName("PrimaryBtn")
+        ok_btn.clicked.connect(self.accept)
+        layout.addWidget(ok_btn)
+
+        root.addWidget(box)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+
+
+class VersionSwitchDialog(QDialog):
+    def __init__(self, version_info: dict, theme: str = "dark", lang: str = "id", parent=None):
+        super().__init__(parent)
+        self._lang = "en" if str(lang).lower().startswith("en") else "id"
+        self._repo = (version_info or {}).get("repo", "dudungtoa/kangtoa-lokal-server")
+        self._drag_offset = None
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedWidth(360)
+        self.setStyleSheet(get_theme_qss(theme))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        box = QFrame()
+        box.setObjectName("MainContainer")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        title = QLabel("Switch / Downgrade Version" if self._lang == "en" else "Pilih Versi / Downgrade")
+        title.setObjectName("TitleLabel")
+        close_btn = QPushButton("?")
+        close_btn.setObjectName("IconBtn")
+        close_btn.setFixedSize(26, 26)
+        close_btn.clicked.connect(self.reject)
+        hdr.addWidget(title, 1)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
+
+        desc = QLabel(
+            "Select an available Git tag to switch or roll back if the latest version has an issue."
+            if self._lang == "en"
+            else "Pilih versi (Git Tag) yang tersedia untuk berpindah atau kembali ke versi stabil."
+        )
+        desc.setObjectName("SubtitleLabel")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        self.combo = QComboBox()
+        tags = fetch_available_versions(self._repo)
+        if tags:
+            for t in tags:
+                self.combo.addItem(t, t)
+        else:
+            self.combo.addItem("No Git tags found" if self._lang == "en" else "Belum ada Git Tag", "")
+        layout.addWidget(self.combo)
+
+        btn_row = QHBoxLayout()
+        cancel_btn = QPushButton(tr("btn_cancel", self._lang))
+        cancel_btn.setObjectName("IconBtn")
+        cancel_btn.clicked.connect(self.reject)
+
+        self.apply_btn = QPushButton("Switch Version" if self._lang == "en" else "Pindah Versi")
+        self.apply_btn.setObjectName("PrimaryBtn")
+        self.apply_btn.setEnabled(bool(tags))
+        self.apply_btn.clicked.connect(self._apply_switch)
+
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(self.apply_btn, 1)
+        layout.addLayout(btn_row)
+        root.addWidget(box)
+
+    def _apply_switch(self):
+        target = str(self.combo.currentData() or "").strip()
+        if not target:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Confirm Version Switch" if self._lang == "en" else "Konfirmasi Pindah Versi",
+            f"Switch KLS to {target} and restart?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            run_version_switch_script(target, self._repo)
+            QApplication.quit()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

@@ -148,3 +148,50 @@ if exist "{app_dir}" (
         f.write(script_content)
 
     subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=temp_dir, creationflags=0x08000000)
+
+def fetch_available_versions(repo: str = "dudungtoa/kangtoa-lokal-server") -> list:
+    """Mengambil daftar Git Tags dari repositori GitHub (terbaru di atas)."""
+    import requests
+    url = f"https://api.github.com/repos/{repo}/tags"
+    try:
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list):
+                return [str(item.get("name")) for item in data if item.get("name")]
+    except Exception:
+        pass
+    return []
+
+
+def run_version_switch_script(target_tag: str, repo: str = "dudungtoa/kangtoa-lokal-server"):
+    """Membuat dan menjalankan skrip batch sementara untuk pindah/downgrade ke tag GitHub tertentu."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    python_exe = sys.executable
+    safe_tag = "".join(c for c in str(target_tag) if c.isalnum() or c in ".-_")
+
+    if not safe_tag:
+        return
+
+    bat_content = f"""@echo off
+cd /d "{base_dir}"
+timeout /t 2 /nobreak >nul
+git fetch --tags origin
+git checkout {safe_tag}
+start "" "{python_exe}" "{os.path.join(base_dir, 'main.py')}"
+del "%~f0"
+"""
+    bat_path = os.path.join(tempfile.gettempdir(), "kls_switch_version.bat")
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write(bat_content)
+
+    subprocess.Popen(
+        ["cmd.exe", "/c", bat_path],
+        creationflags=0x08000000 if os.name == "nt" else 0,
+        close_fds=True,
+    )

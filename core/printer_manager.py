@@ -203,7 +203,10 @@ def detect_physical_printers() -> list:
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName | "
+        "$pnp = Get-PnpDevice -Class Printer,PrintQueue -ErrorAction SilentlyContinue; "
+        "$activeNames = @($pnp | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
+        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, "
+        "@{Name='PhysOnline';Expression={ $n=$_.Name.ToLower(); [bool]($activeNames | Where-Object { $_ -like \"*$n*\" -or $n -like \"*$_*\" }) }} | "
         "ConvertTo-Json -Compress"
     )
     try:
@@ -226,12 +229,23 @@ def detect_physical_printers() -> list:
         if not is_physical_printer(name, port):
             continue
         existing_share = str(item.get("ShareName") or "").strip()
+        work_offline = bool(item.get("WorkOffline", False))
+        raw_status = str(item.get("PrinterStatus") or "Normal").strip().lower()
+        phys_online = bool(item.get("PhysOnline", True))
+        if (not phys_online) or work_offline or any(k in raw_status for k in ("offline", "power", "notavailable", "disconnected")):
+            hw_state = "offline"
+        elif any(k in raw_status for k in ("error", "jam", "paper", "toner", "door", "outof")):
+            hw_state = "error"
+        else:
+            hw_state = "ready"
         physical.append({
             "name": name,
             "port": port,
             "shared": bool(item.get("Shared", False)),
             "share_name": existing_share or sanitize_share_name(name),
             "driver": str(item.get("DriverName") or ""),
+            "hw_state": hw_state,
+            "printer_status": raw_status,
         })
 
     physical.sort(key=lambda p: (p["name"].lower(), p["port"].lower()))

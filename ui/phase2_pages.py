@@ -508,6 +508,17 @@ class PrinterPage(QWidget):
         self._local_queues = queues or {}
         if self._broadcaster and self._broadcaster.isRunning():
             self._broadcaster.update_queues(self._local_queues)
+        for p in self._local_printers:
+            hw_state = str(p.get("hw_state") or "ready").lower()
+            jobs = self._local_queues.get(p["name"]) or []
+            if hw_state in ("offline", "error") and jobs:
+                for j in jobs:
+                    st = str(j.get("status") or "").lower()
+                    if "paused" not in st:
+                        control_print_job(p["name"], int(j.get("id") or 0), "pause")
+                        self.log_emitted.emit(
+                            f"Auto-Pause: job #{j.get('id')} pada {p['name']} dijeda karena printer {hw_state.upper()}."
+                        )
         self._render_queue_cards()
 
     def _on_hosts_updated(self, hosts: list):
@@ -559,10 +570,21 @@ class PrinterPage(QWidget):
             info.addWidget(d)
 
             is_shared = bool(p.get("shared"))
+            hw_state = str(p.get("hw_state") or "ready").lower()
+            hw_map = {
+                "ready": ("READY", "#16A34A"),
+                "offline": ("OFFLINE", "#64748B"),
+                "error": ("ERROR", "#DC2626"),
+            }
+            hw_txt, hw_color = hw_map.get(hw_state, ("READY", "#16A34A"))
+            hw_badge = QLabel(hw_txt)
+            hw_badge.setStyleSheet(_badge_style(hw_color, self._theme))
+
             badge = QLabel("SHARED" if is_shared else "LOKAL")
             badge.setStyleSheet(_badge_style("#16A34A" if is_shared else "#64748B", self._theme))
 
             row.addLayout(info, 1)
+            row.addWidget(hw_badge)
             row.addWidget(badge)
 
             is_current = self._busy and self._busy_target == ("host", p["name"])

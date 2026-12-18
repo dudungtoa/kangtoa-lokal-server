@@ -9,7 +9,7 @@ from core.i18n import tr
 from core.localsend_sync import DEFAULT_SAVE_DIR, sanitize_device_alias
 from core.speed_test import SpeedTestWorker
 from core.updater import run_auto_update_script
-from ui.about_dialog import AboutDialog
+from ui.about_dialog import AboutDialog, WhatsNewDialog
 from ui.help_drawer import HelpDialog
 from ui.phase2_pages import LocalSendPage, PrinterPage
 from ui.settings_dialog import SettingsDialog, sanitize_branch_name
@@ -161,6 +161,16 @@ class MainWindow(QWidget):
             self.move(initial_pos[0], initial_pos[1])
 
         self.append_log("Aplikasi KLS berhasil dijalankan.")
+        self._maybe_show_whats_new()
+
+    def _maybe_show_whats_new(self):
+        current_ver = str(self.version_info.get("version", "")).strip()
+        last_seen = str(self._config.get("last_seen_version", "")).strip()
+        if current_ver and current_ver != last_seen:
+            dlg = WhatsNewDialog(self.version_info, self._theme, self._lang, self)
+            dlg.exec()
+            self._config["last_seen_version"] = current_ver
+            self.config_update_requested.emit({"last_seen_version": current_ver})
 
     def _on_child_config_changed(self, updates: dict):
         self._config.update(updates)

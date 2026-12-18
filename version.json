@@ -1,7 +1,5 @@
 {
-  "app_name": "KLS (KangToa Lokal Server)",
-  "version": "0.2.0-beta",
-  "release_notes": "Rilis Fase 2: Sharing Printer Otomatis (Host/Client, filter printer virtual, perbaikan Firewall & Registry) serta Transfer File & Folder kompatibel LocalSend.",
+  "version": "0.2.1-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "developer_url": "https://dudungtoa.github.io/my-cv/"
+  "changelog": "Pembaruan v0.2.1-beta: Notifikasi 'Apa yang Baru' pasca-update, deteksi status Printer READY/OFFLINE/ERROR secara real-time, Auto-Pause saat printer mati/USB lepas, serta opsi pilih versi/downgrade."
 }
