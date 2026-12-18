@@ -312,6 +312,7 @@ class PrinterPage(QWidget):
         self._render_host_cards()
         self._render_client_cards()
         self._render_queue_cards()
+        self._render_recent_jobs()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -581,7 +582,7 @@ class PrinterPage(QWidget):
                     self._seen_job_ids.add(j_key)
                     doc = str(j.get("document") or "Dokumen")
                     ts = datetime.now().strftime("%H:%M:%S")
-                    self._recent_jobs.insert(0, f"[{ts}] {p_name} ? {doc}")
+                    self._recent_jobs.insert(0, {"time": ts, "printer": p_name, "id": int(j.get("id") or 0), "doc": doc})
                     self._recent_jobs = self._recent_jobs[:5]
                     show_toast(
                         "Job Cetak Masuk",
@@ -747,9 +748,13 @@ class PrinterPage(QWidget):
             bar = QProgressBar()
             if total > 0:
                 pct = int(min(100, (printed / total) * 100))
-                bar.setRange(0, 100)
-                bar.setValue(pct)
-                bar.setFormat(f"{pct}% ({printed}/{total})")
+                if pct <= 0:
+                    bar.setRange(0, 0)
+                    bar.setFormat('Memproses...')
+                else:
+                    bar.setRange(0, 100)
+                    bar.setValue(pct)
+                bar.setFormat("Memproses..." if pct <= 0 else f"{pct}%")
             else:
                 bar.setRange(0, 0)
                 bar.setFormat(str(j.get("status", "Mencetak...")))
@@ -1448,3 +1453,45 @@ class LocalSendPage(QWidget):
 
     def _on_service_log(self, msg: str):
         self.log_emitted.emit(msg)
+
+    def _render_recent_jobs(self):
+        if not hasattr(self, "recent_jobs_box"):
+            return
+        while self.recent_jobs_box.count():
+            child = self.recent_jobs_box.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        if not self._recent_jobs:
+            empty = QFrame()
+            empty.setObjectName("Card")
+            el = QHBoxLayout(empty)
+            el.setContentsMargins(12, 8, 12, 8)
+            lbl = QLabel("Belum ada riwayat cetak terbaru.")
+            lbl.setObjectName("CardDesc")
+            el.addWidget(lbl)
+            self.recent_jobs_box.addWidget(empty)
+            return
+        for entry in self._recent_jobs[:5]:
+            card = QFrame()
+            card.setObjectName("Card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(12, 7, 10, 7)
+            row.setSpacing(8)
+            if isinstance(entry, dict):
+                txt = f"[{entry['time']}] {entry['doc']}  ?  {entry['printer']}"
+                p_name = entry["printer"]
+                j_id = entry["id"]
+            else:
+                txt = str(entry)
+                p_name, j_id = "", 0
+            lbl = QLabel(txt)
+            lbl.setObjectName("CardDesc")
+            lbl.setWordWrap(True)
+            row.addWidget(lbl, 1)
+            if p_name and j_id:
+                rbtn = QPushButton("Ulangi")
+                rbtn.setObjectName("IconBtn")
+                rbtn.setFixedHeight(24)
+                rbtn.clicked.connect(lambda _=False, pn=p_name, jid=j_id: self._queue_action(pn, jid, "restart"))
+                row.addWidget(rbtn, alignment=Qt.AlignVCenter)
+            self.recent_jobs_box.addWidget(card)

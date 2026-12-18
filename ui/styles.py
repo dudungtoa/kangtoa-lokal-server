@@ -1,7 +1,7 @@
 DARK_THEME_QSS = """
 QWidget {
     font-family: 'Segoe UI', 'Inter', sans-serif;
-    color: #F1F5F9;
+    color: rgba(241, 245, 249, 0.86);
 }
 
 QFrame#MainContainer {
@@ -221,7 +221,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 LIGHT_THEME_QSS = """
 QWidget {
     font-family: 'Segoe UI', 'Inter', sans-serif;
-    color: #0F172A;
+    color: rgba(15, 23, 42, 0.84);
 }
 
 QFrame#MainContainer {

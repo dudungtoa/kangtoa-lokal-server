@@ -14,6 +14,7 @@ from ui.help_drawer import HelpDialog
 from ui.phase2_pages import LocalSendPage, PrinterPage
 from ui.settings_dialog import SettingsDialog, sanitize_branch_name
 from ui.styles import get_theme_qss
+from ui.toast import _enable_win_blur
 from ui.update_dialog import UpdateDialog
 from ui.widgets import LogoAvatar, SpeedGaugeWidget, WifiPingIcon
 
@@ -40,6 +41,7 @@ class MainWindow(QWidget):
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self._blur_applied = False
         self.setFixedSize(520, 660)
         self.setStyleSheet(get_theme_qss(self._theme))
 
@@ -559,3 +561,9 @@ class MainWindow(QWidget):
             self._drag_offset = None
             pos = self.pos()
             self.position_changed.emit([pos.x(), pos.y()])
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_blur_applied", False):
+            _enable_win_blur(self.winId())
+            self._blur_applied = True
