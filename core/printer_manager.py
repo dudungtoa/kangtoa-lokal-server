@@ -270,7 +270,9 @@ def get_print_jobs(printer_name: str) -> list:
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         f"$jobs = Get-PrintJob -PrinterName '{ps_name}' -ErrorAction SilentlyContinue; "
         "if ($jobs) { "
-        "$jobs | Select-Object Id, DocumentName, UserName, ComputerName, JobStatus, TotalPages, PagesPrinted, SubmittedTime | "
+        "$jobs | Select-Object Id, DocumentName, UserName, ComputerName, "
+        "@{Name='JobStatus';Expression={[string]$_.JobStatus}}, "
+        "TotalPages, PagesPrinted, SubmittedTime | "
         "ConvertTo-Json -Compress "
         "}"
     )
@@ -331,6 +333,12 @@ def control_print_job(printer_name: str, job_id: int, action: str) -> tuple:
         if res.returncode == 0:
             return True, f"Aksi '{action}' berhasil untuk job #{job_id} pada {printer_name}."
         err = (res.stderr or res.stdout).strip()
+        err_low = err.lower()
+        if action.lower() == "restart" and ("does not exist" in err_low or "0x80070057" in err_low):
+            return (
+                False,
+                f"Cache job #{job_id} pada {printer_name} sudah tidak tersedia di Windows Spooler (tidak bisa dicetak ulang).",
+            )
         return False, f"Gagal menjalankan '{action}' pada job #{job_id}: {err}"
     except Exception as e:
         return False, f"Error kontrol job #{job_id}: {e}"
@@ -369,7 +377,7 @@ def enable_host_sharing(printer_name: str, share_name: str = "", progress_cb=Non
     try:
         cmd = [
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
-            f"Set-Printer -Name '{ps_name}' -Shared $true -ShareName '{ps_share}'",
+            f"Set-Printer -Name '{ps_name}' -Shared $true -ShareName '{ps_share}' -KeepPrintedJobs $true",
         ]
         res, elapsed = _run_timed(cmd, timeout=30)
         if res.returncode != 0:
@@ -377,7 +385,11 @@ def enable_host_sharing(printer_name: str, share_name: str = "", progress_cb=Non
             msg = f"Gagal mengaktifkan share '{printer_name}': {err}"
             emit(25, msg, msg)
             return {"ok": False, "share_name": final_share, "logs": logs}
-        emit(35, "Sharing printer aktif.", f"Printer '{printer_name}' dibagikan sebagai '{final_share}' ({elapsed} dtk).")
+        emit(
+            35,
+            "Sharing printer & cache Cetak Ulang aktif.",
+            f"Printer '{printer_name}' dibagikan sebagai '{final_share}' dengan KeepPrintedJobs=True ({elapsed} dtk).",
+        )
     except Exception as e:
         msg = f"Error Set-Printer: {e}"
         emit(25, msg, msg)
@@ -509,6 +521,38 @@ def disable_host_sharing(printer_name: str, progress_cb=None) -> dict:
         return {"ok": False, "logs": logs}
 
 
+def _is_printer_connected(host_ip: str, share_name: str) -> bool:
+    """Memeriksa langsung ke Windows Spooler (Get-Printer) apakah printer UNC sudah terpasang."""
+    ip_clean = (host_ip or "").strip().lower()
+    share_clean = (share_name or "").strip().lower()
+    if not ip_clean or not share_clean:
+        return False
+    unc_target = f"\\\\{ip_clean}\\{share_clean}"
+    for item in detect_connected_network_printers():
+        cname = str(item.get("name") or "").lower()
+        cport = str(item.get("port") or "").lower()
+        if (
+            unc_target in cname
+            or unc_target in cport
+            or (ip_clean in cname and share_clean in cname)
+        ):
+            return True
+    return False
+
+
+def _terminate_process_safely(proc: subprocess.Popen) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> dict:
     logs = []
     t_total = time.perf_counter()
@@ -528,12 +572,18 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
         return {"ok": False, "logs": logs}
 
     unc_path = f"\\\\{host_ip.strip()}\\{share_name.strip()}"
-    emit(15, f"Menyiapkan koneksi ke {unc_path}...", f"Menghubungkan ke {unc_path}...")
+    emit(10, f"Memeriksa status koneksi {unc_path}...", f"Menghubungkan ke {unc_path}...")
+
+    if _is_printer_connected(host_ip, share_name):
+        total_elapsed = round(time.perf_counter() - t_total, 2)
+        msg = f"Printer {unc_path} sudah terpasang dan terhubung di Windows ({total_elapsed} dtk)."
+        emit(100, msg, msg)
+        return {"ok": True, "logs": logs}
 
     if is_admin():
         key_guest = r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters"
         if not _reg_dword_equals(key_guest, "AllowInsecureGuestAuth", 1):
-            emit(30, "Mengaktifkan izin SMB Guest lokal...")
+            emit(25, "Mengaktifkan izin SMB Guest lokal...")
             try:
                 _run_cmd(
                     ["reg", "add", key_guest, "/v", "AllowInsecureGuestAuth", "/t", "REG_DWORD", "/d", "1", "/f"],
@@ -542,37 +592,84 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
             except Exception:
                 pass
 
-    emit(55, f"Memasang printer {unc_path}...")
+    emit(50, f"Memasang printer {unc_path}...")
+    add_err = ""
     try:
         res, elapsed = _run_timed([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
             f"Add-Printer -ConnectionName '{_ps_quote(unc_path)}'",
-        ], timeout=120)
+        ], timeout=90)
         if res.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
             msg = f"Berhasil terhubung ke printer {unc_path} ({total_elapsed} dtk)."
             emit(100, msg, msg)
             return {"ok": True, "logs": logs}
-        err = (res.stderr or res.stdout).strip()
-        if err:
-            emit(70, "Mencoba jalur cadangan...", f"Add-Printer gagal ({elapsed} dtk), mencoba jalur cadangan: {err}")
+        add_err = (res.stderr or res.stdout).strip()
+        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer mengembalikan galat ({elapsed} dtk): {add_err}")
     except Exception as e:
-        emit(70, "Mencoba jalur cadangan...", f"Add-Printer error: {e}")
+        add_err = str(e)
+        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer error: {e}")
 
-    emit(82, "Menjalankan printui.dll...")
+    # Beberapa driver (misal POSTEK / HRESULT 0x80070006) melaporkan error padahal printer sudah terdaftar di Spooler
+    if _is_printer_connected(host_ip, share_name):
+        total_elapsed = round(time.perf_counter() - t_total, 2)
+        msg = f"Berhasil terhubung ke printer {unc_path} (terverifikasi di Get-Printer, {total_elapsed} dtk)."
+        emit(100, msg, msg)
+        return {"ok": True, "logs": logs}
+
+    emit(75, "Mencoba jalur cadangan printui.dll (/q)...", "Menjalankan jalur cadangan printui.dll secara senyap (/q)...")
+    proc = None
     try:
-        fallback, elapsed = _run_timed(
-            ["rundll32", "printui.dll,PrintUIEntry", "/in", f"/n{unc_path}"],
-            timeout=120,
+        t_fb = time.perf_counter()
+        proc = subprocess.Popen(
+            ["rundll32", "printui.dll,PrintUIEntry", "/in", "/q", f"/n{unc_path}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
         )
-        if fallback.returncode == 0:
+        max_wait = 30.0
+        deadline = t_fb + max_wait
+        while time.perf_counter() < deadline:
+            if _is_printer_connected(host_ip, share_name):
+                _terminate_process_safely(proc)
+                total_elapsed = round(time.perf_counter() - t_total, 2)
+                msg = f"Berhasil terhubung ke printer {unc_path} via jalur cadangan ({total_elapsed} dtk)."
+                emit(100, msg, msg)
+                return {"ok": True, "logs": logs}
+
+            rc = proc.poll()
+            if rc is not None:
+                if _is_printer_connected(host_ip, share_name) or rc == 0:
+                    total_elapsed = round(time.perf_counter() - t_total, 2)
+                    msg = f"Perintah koneksi terkirim ke {unc_path} ({total_elapsed} dtk). Periksa daftar Printers & Scanners Windows."
+                    emit(100, msg, msg)
+                    return {"ok": True, "logs": logs}
+                fb_elapsed = round(time.perf_counter() - t_fb, 2)
+                msg = f"Gagal menyambung ke {unc_path} (printui kode {rc}, {fb_elapsed} dtk)."
+                emit(100, msg, msg)
+                return {"ok": False, "logs": logs}
+
+            elapsed_fb = time.perf_counter() - t_fb
+            pct = min(95, 75 + int((elapsed_fb / max_wait) * 20))
+            emit(pct, f"Menunggu pemasangan printer ({int(elapsed_fb)} dtk)...")
+            time.sleep(2.0)
+
+        # Batas waktu 30 detik tercapai: cek sekali lagi sebelum memutus proses fallback
+        _terminate_process_safely(proc)
+        if _is_printer_connected(host_ip, share_name):
             total_elapsed = round(time.perf_counter() - t_total, 2)
-            msg = f"Perintah koneksi terkirim ke {unc_path} ({total_elapsed} dtk). Periksa daftar Printers & Scanners Windows."
+            msg = f"Berhasil terhubung ke printer {unc_path} (terverifikasi di Get-Printer, {total_elapsed} dtk)."
             emit(100, msg, msg)
             return {"ok": True, "logs": logs}
-        msg = f"Gagal menyambung ke {unc_path} ({elapsed} dtk): {(fallback.stderr or fallback.stdout).strip()}"
+
+        msg = (
+            f"Waktu tunggu koneksi ke {unc_path} habis (30 dtk) dan printer belum muncul di Windows."
+            + (f" Detail awal: {add_err}" if add_err else "")
+        )
         emit(100, msg, msg)
     except Exception as e:
+        _terminate_process_safely(proc)
         msg = f"Gagal menjalankan fallback printui: {e}"
         emit(100, msg, msg)
 

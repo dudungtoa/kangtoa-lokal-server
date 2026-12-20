@@ -216,6 +216,40 @@ QScrollBar::handle:vertical:hover {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
+
+QMessageBox {
+    background-color: #0E1621;
+    color: #F1F5F9;
+}
+
+QMessageBox QLabel {
+    color: #F1F5F9;
+    background-color: transparent;
+    font-size: 12px;
+}
+
+QMessageBox QPushButton {
+    background-color: #22303F;
+    color: #F8FAFC;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 6px 16px;
+    min-width: 72px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #2AABEE;
+    border-color: #2AABEE;
+    color: #FFFFFF;
+}
+
+QMessageBox QPushButton:pressed {
+    background-color: #1D8BC2;
+    border-color: #1D8BC2;
+    color: #FFFFFF;
+}
 """
 
 LIGHT_THEME_QSS = """
@@ -435,6 +469,40 @@ QScrollBar::handle:vertical:hover {
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
+}
+
+QMessageBox {
+    background-color: #F4F6F9;
+    color: #0F172A;
+}
+
+QMessageBox QLabel {
+    color: #0F172A;
+    background-color: transparent;
+    font-size: 12px;
+}
+
+QMessageBox QPushButton {
+    background-color: #E2E8F0;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 6px 16px;
+    min-width: 72px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #2AABEE;
+    border-color: #2AABEE;
+    color: #FFFFFF;
+}
+
+QMessageBox QPushButton:pressed {
+    background-color: #1D8BC2;
+    border-color: #1D8BC2;
+    color: #FFFFFF;
 }
 """
 

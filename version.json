@@ -1,5 +1,5 @@
 {
-  "version": "0.2.4-beta",
+  "version": "0.2.5-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis uji coba v0.2.4-beta: Single-Instance anti-ganda (otomatis buka Mode Normal & notifikasi jika KLS sudah berjalan di latar belakang), perbaikan crash Cetak Ulang & duplikasi Riwayat Cetak, peningkatan deteksi printer non-USB dan LocalSend HTTPS, glassmorphism transparan + blur pada Mode Normal, serta stabilitas thread dan updater."
+  "changelog": "Rilis uji coba v0.2.5-beta: Verifikasi koneksi Client via Get-Printer sebelum/sesudah Add-Printer serta fallback rundll32 senyap (/q) dengan polling maks 30 detik, styling QMessageBox eksplisit pada Mode Gelap & Terang, serta aktivasi KeepPrintedJobs di Host dengan pemisahan job Printed/Retained ke Riwayat Cetak (maks 30 job/printer)."
 }

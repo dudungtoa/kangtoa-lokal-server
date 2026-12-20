@@ -81,6 +81,21 @@ def _progress_color(state: str) -> str:
     return "#2AABEE"
 
 
+def _is_retained_job(job: dict) -> bool:
+    """Mengembalikan True jika job sudah selesai dicetak dan hanya tersimpan di cache Spooler (Printed/Retained)."""
+    st = str((job or {}).get("status") or "").strip().lower()
+    if any(k in st for k in ("printed", "retained", "complete")):
+        if any(k in st for k in ("printing", "spooling", "restarted")):
+            return False
+        return True
+    if st.isdigit():
+        bits = int(st)
+        is_done = bool(bits & (128 | 4096 | 8192))
+        is_active = bool(bits & (8 | 16 | 2048))
+        return is_done and not is_active
+    return False
+
+
 
 class DetectPrintersWorker(QThread):
     done = Signal(list, list)
@@ -302,6 +317,9 @@ class PrinterPage(QWidget):
         self._net_printers_worker = None
         self._batch_job_worker = None
         self._seen_job_ids = set()
+        self._spooler_job_keys = set()
+        self._initial_queue_polled = False
+        self._max_retained_per_printer = 30
         self._recent_jobs = []
         self._history_page = 1
         self._history_page_size = 5
@@ -630,7 +648,28 @@ class PrinterPage(QWidget):
         self._queue_worker.start()
 
     def _on_queues_polled(self, queues: dict):
-        self._local_queues = queues or {}
+        raw_queues = queues or {}
+        active_queues = {}
+        retained_by_printer = {}
+        new_spooler_keys = set()
+
+        for p_name, jobs in raw_queues.items():
+            act_list = []
+            ret_list = []
+            for j in (jobs or []):
+                jid = int(j.get("id") or 0)
+                if jid:
+                    new_spooler_keys.add((p_name, jid))
+                if _is_retained_job(j):
+                    ret_list.append(j)
+                else:
+                    act_list.append(j)
+            active_queues[p_name] = act_list
+            retained_by_printer[p_name] = ret_list
+
+        spooler_keys_changed = new_spooler_keys != self._spooler_job_keys
+        self._spooler_job_keys = new_spooler_keys
+        self._local_queues = active_queues
         if self._broadcaster and self._broadcaster.isRunning():
             self._broadcaster.update_queues(self._local_queues)
 
@@ -642,12 +681,13 @@ class PrinterPage(QWidget):
             if isinstance(e, dict)
         }
 
-        for p_name, jobs in self._local_queues.items():
+        for p_name, jobs in raw_queues.items():
             for j in (jobs or []):
                 jid = int(j.get("id") or 0)
                 if not jid:
                     continue
                 j_key = (p_name, jid)
+                is_ret = _is_retained_job(j)
                 if j_key not in self._seen_job_ids:
                     self._seen_job_ids.add(j_key)
                     doc = str(j.get("document") or j.get("name") or f"Job #{jid}")
@@ -660,20 +700,61 @@ class PrinterPage(QWidget):
                         })
                         existing_ids.add(j_key)
                         history_changed = True
-                    show_toast(
-                        "Job Cetak Masuk",
-                        f"{doc} -> {p_name}",
-                        accent="#38BDF8",
-                        theme=self._theme,
-                    )
-                    self.log_emitted.emit(f"Job masuk: {doc} pada {p_name}.")
+                    # Hindari spam toast saat startup untuk job Printed/Retained lama yang sudah ada di Spooler
+                    if self._initial_queue_polled or not is_ret:
+                        show_toast(
+                            "Job Cetak Masuk",
+                            f"{doc} -> {p_name}",
+                            accent="#38BDF8",
+                            theme=self._theme,
+                        )
+                        self.log_emitted.emit(f"Job masuk: {doc} pada {p_name}.")
 
-        if history_changed:
-            self._recent_jobs = self._recent_jobs[:50]
+        self._initial_queue_polled = True
+
+        # Batasi maksimal 30 job retained per printer di Windows Spooler & Riwayat Cetak
+        batch_tasks = []
+        pruned_keys = set()
+        for p_name, ret_list in retained_by_printer.items():
+            if len(ret_list) > self._max_retained_per_printer:
+                sorted_ret = sorted(ret_list, key=lambda x: int(x.get("id") or 0))
+                excess = sorted_ret[:-self._max_retained_per_printer]
+                for old_j in excess:
+                    old_id = int(old_j.get("id") or 0)
+                    if old_id:
+                        pruned_keys.add((p_name, old_id))
+                        batch_tasks.append((
+                            p_name,
+                            old_id,
+                            "cancel",
+                            f"Auto-Bersih Spooler: hapus cache lama job #{old_id} pada {p_name}.",
+                        ))
+
+        if pruned_keys:
+            self._recent_jobs = [
+                e for e in self._recent_jobs
+                if not (isinstance(e, dict) and (e.get("printer"), int(e.get("id") or 0)) in pruned_keys)
+            ]
+            history_changed = True
+
+        # Pastikan daftar riwayat per printer tidak melebihi batas 30 job
+        per_printer_count = {}
+        trimmed_history = []
+        for entry in self._recent_jobs:
+            if isinstance(entry, dict):
+                pn = entry.get("printer", "")
+                cnt = per_printer_count.get(pn, 0)
+                if cnt >= self._max_retained_per_printer:
+                    history_changed = True
+                    continue
+                per_printer_count[pn] = cnt + 1
+            trimmed_history.append(entry)
+        self._recent_jobs = trimmed_history
+
+        if history_changed or spooler_keys_changed:
             self._render_recent_jobs()
 
-        # Jalankan auto-pause di background thread agar UI tidak hang
-        pause_tasks = []
+        # Jalankan auto-pause hanya untuk job AKTIF (bukan Printed/Retained) di background thread
         for p in self._local_printers:
             hw_state = str(p.get("hw_state") or "ready").lower()
             jobs = self._local_queues.get(p["name"]) or []
@@ -682,14 +763,14 @@ class PrinterPage(QWidget):
                     jid = int(j.get("id") or 0)
                     st = str(j.get("status") or "").lower()
                     if jid and "paused" not in st:
-                        pause_tasks.append((
+                        batch_tasks.append((
                             p["name"],
                             jid,
                             "pause",
                             f"Auto-Pause: job #{jid} pada {p['name']} dijeda karena printer {hw_state.upper()}.",
                         ))
-        if pause_tasks and not (self._batch_job_worker and self._batch_job_worker.isRunning()):
-            self._batch_job_worker = BatchJobControlWorker(pause_tasks)
+        if batch_tasks and not (self._batch_job_worker and self._batch_job_worker.isRunning()):
+            self._batch_job_worker = BatchJobControlWorker(batch_tasks)
             self._batch_job_worker.log_emitted.connect(self.log_emitted.emit)
             self._batch_job_worker.done.connect(self._poll_queues)
             self._batch_job_worker.start()
@@ -794,12 +875,14 @@ class PrinterPage(QWidget):
 
         for printer_name, jobs in self._local_queues.items():
             for j in jobs:
-                all_jobs.append((True, printer_name, j))
+                if not _is_retained_job(j):
+                    all_jobs.append((True, printer_name, j))
 
         for host in self._remote_hosts:
             for printer_name, jobs in (host.get("queues") or {}).items():
                 for j in jobs:
-                    all_jobs.append((False, f"{printer_name} ({host['hostname']})", j))
+                    if not _is_retained_job(j):
+                        all_jobs.append((False, f"{printer_name} ({host['hostname']})", j))
 
         if not all_jobs:
             card = QFrame()
@@ -893,9 +976,23 @@ class PrinterPage(QWidget):
         self._job_worker.done.connect(self._on_job_control_done)
         self._job_worker.start()
 
+    def _reprint_history_job(self, printer_name: str, job_id: int):
+        if (printer_name, int(job_id)) not in self._spooler_job_keys:
+            msg = (
+                f"Cache job #{job_id} ({printer_name}) sudah tidak tersedia di Windows Spooler "
+                "sehingga tidak bisa dicetak ulang. Pastikan Host sudah klik 'Share'/'Perbarui' agar dokumen baru tersimpan."
+            )
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            show_toast("Cache Cetak Tidak Tersedia", msg, accent="#F59E0B", theme=self._theme)
+            return
+        self._control_job(printer_name, int(job_id), "restart")
+
     def _on_job_control_done(self, ok: bool, msg: str):
         self.action_status.setText(msg)
         self.log_emitted.emit(msg)
+        if not ok:
+            show_toast("Kontrol Antrian Gagal", msg, accent="#DC2626", theme=self._theme)
         self._poll_queues()
 
     def _hist_key(self, entry):
@@ -918,18 +1015,12 @@ class PrinterPage(QWidget):
         self._render_recent_jobs()
 
     def _cancel_active_jobs_async(self, entries: list):
-        active_keys = {
-            (p_name, int(j.get("id") or 0))
-            for p_name, jobs in self._local_queues.items()
-            for j in (jobs or [])
-            if int(j.get("id") or 0)
-        }
         tasks = []
         for entry in entries:
             if isinstance(entry, dict) and entry.get("printer") and entry.get("id"):
                 key = (entry["printer"], int(entry["id"]))
-                if key in active_keys:
-                    tasks.append((key[0], key[1], "cancel", f"Job #{key[1]} pada {key[0]} dibatalkan dari riwayat."))
+                if key in self._spooler_job_keys:
+                    tasks.append((key[0], key[1], "cancel", f"Cache/job #{key[1]} pada {key[0]} dihapus dari Windows Spooler."))
         if tasks and not (self._batch_job_worker and self._batch_job_worker.isRunning()):
             self._batch_job_worker = BatchJobControlWorker(tasks)
             self._batch_job_worker.log_emitted.connect(self.log_emitted.emit)
@@ -1099,11 +1190,12 @@ class PrinterPage(QWidget):
                 act = QHBoxLayout()
                 act.setContentsMargins(26, 2, 0, 2)
                 act.setSpacing(8)
+                has_cache = (p_name, j_id) in self._spooler_job_keys
                 rbtn = QPushButton("Cetak Ulang")
                 rbtn.setFixedHeight(28)
                 rbtn.setCursor(Qt.PointingHandCursor)
-                rbtn.setStyleSheet(primary_style)
-                rbtn.clicked.connect(lambda _=False, pn=p_name, jid=j_id: self._control_job(pn, jid, "restart"))
+                rbtn.setStyleSheet(primary_style if has_cache else neutral_style)
+                rbtn.clicked.connect(lambda _=False, pn=p_name, jid=j_id: self._reprint_history_job(pn, jid))
 
                 hbtn = QPushButton("Hapus")
                 hbtn.setFixedHeight(28)
@@ -1111,8 +1203,14 @@ class PrinterPage(QWidget):
                 hbtn.setStyleSheet(danger_style)
                 hbtn.clicked.connect(lambda _=False, key=k: (self._history_selected.add(key), self._delete_hist_selected()))
 
+                cache_lbl = QLabel("Cache siap" if has_cache else "Cache habis")
+                cache_lbl.setStyleSheet(
+                    f"color: {'#22C55E' if has_cache else fg_muted}; font-size: 10px; font-weight: 600;"
+                )
+
                 act.addWidget(rbtn)
                 act.addWidget(hbtn)
+                act.addWidget(cache_lbl)
                 act.addStretch(1)
                 vlay.addLayout(act)
 
