@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QMessageBox, QTextBrowser, QVBoxLayout
+    QComboBox, QMessageBox, QStyledItemDelegate, QTextBrowser, QVBoxLayout
 )
 from core.i18n import tr
 from core.updater import UpdateChecker, fetch_available_versions, run_version_switch_script
@@ -548,6 +548,8 @@ class VersionSwitchDialog(QDialog):
         layout.addWidget(desc)
 
         self.combo = QComboBox()
+        self.combo.setItemDelegate(QStyledItemDelegate(self.combo))
+        self.combo.setCursor(Qt.PointingHandCursor)
         self.combo.addItem("Loading versions..." if self._lang == "en" else "Memuat daftar versi...", "")
         self.combo.setEnabled(False)
         layout.addWidget(self.combo)

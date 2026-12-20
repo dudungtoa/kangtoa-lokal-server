@@ -1,5 +1,5 @@
 {
-  "version": "0.2.6-beta",
+  "version": "0.2.7-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis uji coba v0.2.6-beta: Timeout Add-Printer 35 detik dengan info pemasangan driver 1-2 menit, polling Get-Printer pada fallback rundll32 /q hingga 120 detik (cek tiap 3 detik) beserta pengecekan akhir dan pesan error ringkas, serta aktivasi otomatis KeepPrintedJobs pada seluruh printer shared saat Host dibuka (mode Admin)."
+  "changelog": "Rilis uji coba v0.2.7-beta: Perbaikan warna dropdown daftar versi (QComboBox & popup) pada dialog Pilih Versi / Downgrade dengan QStyledItemDelegate agar kontras dan terbaca jelas di Mode Gelap & Mode Terang, serta penyempurnaan batas tunggu/verifikasi koneksi Client ke shared printer dan auto-aktif KeepPrintedJobs di Host."
 }
