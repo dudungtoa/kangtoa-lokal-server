@@ -24,6 +24,7 @@ from core.printer_manager import (
     disable_host_sharing,
     disconnect_shared_printer,
     enable_host_sharing,
+    enable_keep_printed_jobs,
     get_local_ip,
     get_print_jobs,
     is_admin,
@@ -111,6 +112,17 @@ class NetPrintersWorker(QThread):
 
     def run(self):
         self.done.emit(detect_connected_network_printers())
+
+
+class KeepPrintedJobsWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, printer_names: list):
+        super().__init__()
+        self.printer_names = list(printer_names)
+
+    def run(self):
+        self.done.emit(enable_keep_printed_jobs(self.printer_names))
 
 
 class BatchJobControlWorker(QThread):
@@ -316,6 +328,8 @@ class PrinterPage(QWidget):
         self._disconnect_worker = None
         self._net_printers_worker = None
         self._batch_job_worker = None
+        self._keep_jobs_worker = None
+        self._keep_jobs_attempted = set()
         self._seen_job_ids = set()
         self._spooler_job_keys = set()
         self._initial_queue_polled = False
@@ -542,6 +556,7 @@ class PrinterPage(QWidget):
             self._queue_worker,
             self._job_worker,
             self._batch_job_worker,
+            self._keep_jobs_worker,
         ):
             if w and w.isRunning():
                 w.wait(1500)
@@ -635,6 +650,40 @@ class PrinterPage(QWidget):
         self._render_client_cards()
         self._poll_queues()
         self._emit_pill_status()
+        self._ensure_keep_printed_jobs()
+
+    def _ensure_keep_printed_jobs(self):
+        """Otomatis aktifkan KeepPrintedJobs pada printer shared yang belum aktif (senyap, sekali per printer per sesi)."""
+        if not is_windows() or not is_admin():
+            return
+        if self._keep_jobs_worker and self._keep_jobs_worker.isRunning():
+            return
+        targets = [
+            p["name"]
+            for p in self._local_printers
+            if p.get("shared") and not p.get("keep_printed") and p["name"] not in self._keep_jobs_attempted
+        ]
+        if not targets:
+            return
+        self._keep_jobs_attempted.update(targets)
+        self._keep_jobs_worker = KeepPrintedJobsWorker(targets)
+        self._keep_jobs_worker.done.connect(self._on_keep_printed_jobs_done)
+        self._keep_jobs_worker.start()
+
+    def _on_keep_printed_jobs_done(self, result: dict):
+        ok_names = list(result.get("ok") or [])
+        failed = list(result.get("failed") or [])
+        ok_set = set(ok_names)
+        for p in self._local_printers:
+            if p["name"] in ok_set:
+                p["keep_printed"] = True
+        if ok_names:
+            self.log_emitted.emit(
+                f"Cache Cetak Ulang (KeepPrintedJobs) otomatis diaktifkan pada {len(ok_names)} printer: {', '.join(ok_names)}."
+            )
+        if failed:
+            detail = "; ".join(f"{n} ({err})" for n, err in failed)
+            self.log_emitted.emit(f"Gagal mengaktifkan KeepPrintedJobs otomatis: {detail}")
 
     def _poll_queues(self):
         if not self._local_printers:
@@ -1401,7 +1450,9 @@ class PrinterPage(QWidget):
         self.progress_bar.show()
         self._render_host_cards()
         self._render_client_cards()
-        self.action_status.setText(f"[5%] Menyambung ke \\\\{host_ip}\\{share_name}...")
+        self.action_status.setText(
+            f"[5%] Menyambung ke \\\\{host_ip}\\{share_name} (pemasangan pertama bisa 1-2 menit)..."
+        )
 
         self._connect_worker = ConnectPrinterWorker(host_ip, share_name)
         self._connect_worker.progress.connect(self._on_worker_progress)

@@ -210,7 +210,7 @@ def detect_physical_printers() -> list:
         "$pnpOk = $true; "
         "$activeNames = @($allUsb | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
         "} catch { $pnpOk = $false }; "
-        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, "
+        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, KeepPrintedJobs, "
         "@{Name='PhysOnline';Expression={ "
         "$p = [string]$_.PortName; "
         "if (-not $pnpOk -or ($p -notlike 'USB*' -and $p -notlike 'DOT4*')) { $true } "
@@ -254,6 +254,7 @@ def detect_physical_printers() -> list:
             "driver": str(item.get("DriverName") or ""),
             "hw_state": hw_state,
             "printer_status": raw_status,
+            "keep_printed": bool(item.get("KeepPrintedJobs", False)),
         })
 
     physical.sort(key=lambda p: (p["name"].lower(), p["port"].lower()))
@@ -342,6 +343,49 @@ def control_print_job(printer_name: str, job_id: int, action: str) -> tuple:
         return False, f"Gagal menjalankan '{action}' pada job #{job_id}: {err}"
     except Exception as e:
         return False, f"Error kontrol job #{job_id}: {e}"
+
+
+def enable_keep_printed_jobs(printer_names: list) -> dict:
+    """Mengaktifkan KeepPrintedJobs secara senyap pada daftar printer (butuh Admin).
+
+    Mengembalikan {"ok": [nama...], "failed": [(nama, pesan_error)...]}.
+    """
+    result = {"ok": [], "failed": []}
+    names = [str(n).strip() for n in (printer_names or []) if str(n).strip()]
+    if not names or not is_windows():
+        return result
+    if not is_admin():
+        result["failed"] = [(n, "Butuh akses Administrator.") for n in names]
+        return result
+
+    ps_list = ", ".join(f"'{_ps_quote(n)}'" for n in names)
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$names = @({ps_list}); "
+        "foreach ($n in $names) { "
+        "try { Set-Printer -Name $n -KeepPrintedJobs $true -ErrorAction Stop; Write-Output ('OK|' + $n) } "
+        "catch { Write-Output ('ERR|' + $n + '|' + $_.Exception.Message) } "
+        "}"
+    )
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=20 + 5 * len(names),
+        )
+        for line in (res.stdout or "").splitlines():
+            parts = line.strip().split("|", 2)
+            if len(parts) >= 2 and parts[0] == "OK":
+                result["ok"].append(parts[1])
+            elif len(parts) >= 2 and parts[0] == "ERR":
+                result["failed"].append((parts[1], parts[2] if len(parts) > 2 else "Tidak diketahui"))
+        reported = set(result["ok"]) | {n for n, _ in result["failed"]}
+        for n in names:
+            if n not in reported:
+                err = (res.stderr or "").strip() or "Tidak ada respons dari PowerShell."
+                result["failed"].append((n, err))
+    except Exception as e:
+        result["failed"] = [(n, str(e)) for n in names if n not in result["ok"]]
+    return result
 
 
 def enable_host_sharing(printer_name: str, share_name: str = "", progress_cb=None) -> dict:
@@ -592,23 +636,32 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
             except Exception:
                 pass
 
-    emit(50, f"Memasang printer {unc_path}...")
+    emit(
+        50,
+        f"Memasang printer {unc_path} (pertama kali bisa 1-2 menit)...",
+        f"Memasang driver jaringan {unc_path} (pemasangan pertama kali dapat memakan waktu 1-2 menit)...",
+    )
     add_err = ""
     try:
         res, elapsed = _run_timed([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
             f"Add-Printer -ConnectionName '{_ps_quote(unc_path)}'",
-        ], timeout=90)
+        ], timeout=35)
         if res.returncode == 0:
             total_elapsed = round(time.perf_counter() - t_total, 2)
             msg = f"Berhasil terhubung ke printer {unc_path} ({total_elapsed} dtk)."
             emit(100, msg, msg)
             return {"ok": True, "logs": logs}
-        add_err = (res.stderr or res.stdout).strip()
-        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer mengembalikan galat ({elapsed} dtk): {add_err}")
+        raw_err = (res.stderr or res.stdout).strip()
+        first_line = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), "")
+        add_err = first_line[:140]
+        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer belum selesai ({elapsed} dtk): {add_err or 'galat tidak diketahui'}")
+    except subprocess.TimeoutExpired:
+        add_err = "Add-Printer melewati batas waktu 35 dtk"
+        emit(65, "Memverifikasi status printer di Windows...", "Add-Printer melewati batas 35 dtk; beralih ke jalur cadangan...")
     except Exception as e:
-        add_err = str(e)
-        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer error: {e}")
+        add_err = f"{type(e).__name__}: {str(e)[:120]}"
+        emit(65, "Memverifikasi status printer di Windows...", f"Add-Printer error: {add_err}")
 
     # Beberapa driver (misal POSTEK / HRESULT 0x80070006) melaporkan error padahal printer sudah terdaftar di Spooler
     if _is_printer_connected(host_ip, share_name):
@@ -628,8 +681,10 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
             stderr=subprocess.PIPE,
             creationflags=CREATE_NO_WINDOW,
         )
-        max_wait = 30.0
+        max_wait = 120.0
+        poll_interval = 3.0
         deadline = t_fb + max_wait
+        rc_logged = False
         while time.perf_counter() < deadline:
             if _is_printer_connected(host_ip, share_name):
                 _terminate_process_safely(proc)
@@ -638,41 +693,43 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
                 emit(100, msg, msg)
                 return {"ok": True, "logs": logs}
 
+            # rundll32 /q sering keluar lebih dulu sementara Spooler masih memasang driver di latar belakang,
+            # jadi kode keluar TIDAK dijadikan penentu sukses/gagal; terus polling Get-Printer sampai batas waktu.
             rc = proc.poll()
-            if rc is not None:
-                if _is_printer_connected(host_ip, share_name) or rc == 0:
-                    total_elapsed = round(time.perf_counter() - t_total, 2)
-                    msg = f"Perintah koneksi terkirim ke {unc_path} ({total_elapsed} dtk). Periksa daftar Printers & Scanners Windows."
-                    emit(100, msg, msg)
-                    return {"ok": True, "logs": logs}
+            if rc is not None and not rc_logged:
+                rc_logged = True
                 fb_elapsed = round(time.perf_counter() - t_fb, 2)
-                msg = f"Gagal menyambung ke {unc_path} (printui kode {rc}, {fb_elapsed} dtk)."
-                emit(100, msg, msg)
-                return {"ok": False, "logs": logs}
+                emit(
+                    85,
+                    "Menunggu Windows menyelesaikan pemasangan driver...",
+                    f"printui selesai (kode {rc}, {fb_elapsed} dtk); menunggu printer muncul di Get-Printer...",
+                )
 
             elapsed_fb = time.perf_counter() - t_fb
             pct = min(95, 75 + int((elapsed_fb / max_wait) * 20))
-            emit(pct, f"Menunggu pemasangan printer ({int(elapsed_fb)} dtk)...")
-            time.sleep(2.0)
+            emit(pct, f"Menunggu pemasangan driver printer ({int(elapsed_fb)}/{int(max_wait)} dtk)...")
+            time.sleep(poll_interval)
 
-        # Batas waktu 30 detik tercapai: cek sekali lagi sebelum memutus proses fallback
         _terminate_process_safely(proc)
-        if _is_printer_connected(host_ip, share_name):
-            total_elapsed = round(time.perf_counter() - t_total, 2)
-            msg = f"Berhasil terhubung ke printer {unc_path} (terverifikasi di Get-Printer, {total_elapsed} dtk)."
-            emit(100, msg, msg)
-            return {"ok": True, "logs": logs}
-
-        msg = (
-            f"Waktu tunggu koneksi ke {unc_path} habis (30 dtk) dan printer belum muncul di Windows."
-            + (f" Detail awal: {add_err}" if add_err else "")
-        )
-        emit(100, msg, msg)
     except Exception as e:
         _terminate_process_safely(proc)
-        msg = f"Gagal menjalankan fallback printui: {e}"
-        emit(100, msg, msg)
+        emit(95, "Memverifikasi status akhir printer...", f"Jalur cadangan printui error: {type(e).__name__}")
 
+    # Pengecekan akhir: beri jeda singkat agar Spooler selesai menulis entri printer sebelum menyatakan gagal
+    emit(97, "Pengecekan akhir status printer di Windows...")
+    time.sleep(1.5)
+    if _is_printer_connected(host_ip, share_name):
+        total_elapsed = round(time.perf_counter() - t_total, 2)
+        msg = f"Berhasil terhubung ke printer {unc_path} (terverifikasi pada pengecekan akhir, {total_elapsed} dtk)."
+        emit(100, msg, msg)
+        return {"ok": True, "logs": logs}
+
+    total_elapsed = round(time.perf_counter() - t_total, 2)
+    msg = (
+        f"Koneksi ke {unc_path} melebihi batas waktu ({total_elapsed} dtk) dan printer belum terdeteksi di Windows. "
+        "Coba klik 'Pindai Ulang' beberapa saat lagi atau periksa driver di Host."
+    )
+    emit(100, msg, msg)
     return {"ok": False, "logs": logs}
 
 

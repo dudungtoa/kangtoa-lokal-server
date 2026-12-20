@@ -1,5 +1,5 @@
 {
-  "version": "0.2.5-beta",
+  "version": "0.2.6-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis uji coba v0.2.5-beta: Verifikasi koneksi Client via Get-Printer sebelum/sesudah Add-Printer serta fallback rundll32 senyap (/q) dengan polling maks 30 detik, styling QMessageBox eksplisit pada Mode Gelap & Terang, serta aktivasi KeepPrintedJobs di Host dengan pemisahan job Printed/Retained ke Riwayat Cetak (maks 30 job/printer)."
+  "changelog": "Rilis uji coba v0.2.6-beta: Timeout Add-Printer 35 detik dengan info pemasangan driver 1-2 menit, polling Get-Printer pada fallback rundll32 /q hingga 120 detik (cek tiap 3 detik) beserta pengecekan akhir dan pesan error ringkas, serta aktivasi otomatis KeepPrintedJobs pada seluruh printer shared saat Host dibuka (mode Admin)."
 }
