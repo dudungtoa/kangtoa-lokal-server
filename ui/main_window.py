@@ -8,7 +8,7 @@ from core.config_manager import add_speedtest_record
 from core.i18n import tr
 from core.localsend_sync import DEFAULT_SAVE_DIR, sanitize_device_alias
 from core.speed_test import SpeedTestWorker
-from core.updater import run_auto_update_script
+from core.updater import spawn_relaunch_script
 from ui.about_dialog import AboutDialog, WhatsNewDialog
 from ui.help_drawer import HelpDialog
 from ui.phase2_pages import LocalSendPage, PrinterPage
@@ -482,9 +482,9 @@ class MainWindow(QWidget):
         self.append_log(f"Pembaruan ditemukan: v{update_info.get('version')}")
         dlg = UpdateDialog(update_info, self.version_info.get("version", "0.2.0-beta"), self._theme, self)
         if dlg.exec():
-            self.append_log("Menjalankan proses pembaruan otomatis...")
+            self.append_log("Pembaruan selesai. Memulai ulang KLS...")
             self.stop_background_services()
-            run_auto_update_script(update_info.get("repo", "dudungtoa/kangtoa-lokal-server"))
+            spawn_relaunch_script()
             self.close()
             QApplication.quit()
 

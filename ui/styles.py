@@ -309,6 +309,22 @@ QComboBox QAbstractItemView::item:selected {
     background-color: #0EA5E9;
     color: #FFFFFF;
 }
+
+QProgressBar {
+    background-color: #0F172A;
+    color: #F8FAFC;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    height: 16px;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+QProgressBar::chunk {
+    background-color: #0EA5E9;
+    border-radius: 6px;
+}
 """
 
 LIGHT_THEME_QSS = """
@@ -621,6 +637,22 @@ QComboBox QAbstractItemView::item:hover {
 QComboBox QAbstractItemView::item:selected {
     background-color: #0EA5E9;
     color: #FFFFFF;
+}
+
+QProgressBar {
+    background-color: #E2E8F0;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 7px;
+    height: 16px;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+QProgressBar::chunk {
+    background-color: #0EA5E9;
+    border-radius: 6px;
 }
 """
 

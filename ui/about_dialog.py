@@ -1,13 +1,18 @@
 import os
 import re
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
     QComboBox, QMessageBox, QStyledItemDelegate, QTextBrowser, QVBoxLayout
 )
 from core.i18n import tr
-from core.updater import UpdateChecker, fetch_available_versions, run_version_switch_script
+from core.updater import (
+    UpdateChecker,
+    VersionOperationWorker,
+    fetch_available_versions,
+    spawn_relaunch_script,
+)
 from ui.styles import get_theme_qss
 from ui.widgets import LogoAvatar
 
@@ -354,9 +359,17 @@ class AboutDialog(QDialog):
         ver_btn.clicked.connect(self._open_version_switcher)
         layout.addWidget(ver_btn)
 
+        self.check_progress = QProgressBar()
+        self.check_progress.setRange(0, 0)
+        self.check_progress.setTextVisible(False)
+        self.check_progress.setFixedHeight(8)
+        self.check_progress.hide()
+        layout.addWidget(self.check_progress)
+
         self.status_lbl = QLabel("")
         self.status_lbl.setObjectName("SubtitleLabel")
         self.status_lbl.setAlignment(Qt.AlignCenter)
+        self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
 
         root.addWidget(box)
@@ -373,8 +386,9 @@ class AboutDialog(QDialog):
         if self._checker and self._checker.isRunning():
             return
         self.upd_btn.setEnabled(False)
+        self.check_progress.show()
         self.status_lbl.setText(
-            "Checking GitHub..." if self._lang == "en" else "Memeriksa GitHub..."
+            "Checking GitHub..." if self._lang == "en" else "Memeriksa pembaruan di GitHub..."
         )
         self._checker = UpdateChecker(self.version_info)
         self._checker.update_available.connect(self._on_update_found)
@@ -402,6 +416,7 @@ class AboutDialog(QDialog):
         )
 
     def _on_check_done(self):
+        self.check_progress.hide()
         self.upd_btn.setEnabled(True)
 
     def done(self, result: int):
@@ -506,6 +521,11 @@ class _FetchTagsWorker(QThread):
         self.done.emit(fetch_available_versions(self.repo))
 
 
+def _is_prerelease_tag(tag: str) -> bool:
+    low = str(tag or "").strip().lower()
+    return any(tok in low for tok in ("-beta", "-alpha", "-rc"))
+
+
 class VersionSwitchDialog(QDialog):
     def __init__(self, version_info: dict, theme: str = "dark", lang: str = "id", parent=None):
         super().__init__(parent)
@@ -513,9 +533,13 @@ class VersionSwitchDialog(QDialog):
         self._repo = (version_info or {}).get("repo", "dudungtoa/kangtoa-lokal-server")
         self._drag_offset = None
         self._tags_worker = None
+        self._switch_worker = None
+        self._is_switching = False
+        self._all_tags = []
+        self._tags_loaded = False
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(360)
+        self.setFixedWidth(380)
         self.setStyleSheet(get_theme_qss(theme))
 
         root = QVBoxLayout(self)
@@ -530,12 +554,12 @@ class VersionSwitchDialog(QDialog):
         hdr = QHBoxLayout()
         title = QLabel("Switch / Downgrade Version" if self._lang == "en" else "Pilih Versi / Downgrade")
         title.setObjectName("TitleLabel")
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("IconBtn")
-        close_btn.setFixedSize(26, 26)
-        close_btn.clicked.connect(self.reject)
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setObjectName("IconBtn")
+        self.close_btn.setFixedSize(26, 26)
+        self.close_btn.clicked.connect(self.reject)
         hdr.addWidget(title, 1)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(self.close_btn)
         layout.addLayout(hdr)
 
         desc = QLabel(
@@ -547,6 +571,25 @@ class VersionSwitchDialog(QDialog):
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self.beta_cb = QCheckBox(
+            "Include beta versions" if self._lang == "en" else "Sertakan versi beta"
+        )
+        self.beta_cb.setChecked(False)
+        self.beta_cb.setCursor(Qt.PointingHandCursor)
+        self.beta_cb.toggled.connect(self._refresh_combo_items)
+
+        self.refresh_btn = QPushButton("↻ Refresh")
+        self.refresh_btn.setObjectName("IconBtn")
+        self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.setFixedHeight(26)
+        self.refresh_btn.clicked.connect(self._reload_tags)
+
+        opt_row.addWidget(self.beta_cb, 1)
+        opt_row.addWidget(self.refresh_btn)
+        layout.addLayout(opt_row)
+
         self.combo = QComboBox()
         self.combo.setItemDelegate(QStyledItemDelegate(self.combo))
         self.combo.setCursor(Qt.PointingHandCursor)
@@ -554,62 +597,177 @@ class VersionSwitchDialog(QDialog):
         self.combo.setEnabled(False)
         layout.addWidget(self.combo)
 
+        self.status_lbl = QLabel("")
+        self.status_lbl.setObjectName("SubtitleLabel")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.hide()
+        layout.addWidget(self.status_lbl)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
+
         btn_row = QHBoxLayout()
-        cancel_btn = QPushButton(tr("btn_cancel", self._lang))
-        cancel_btn.setObjectName("IconBtn")
-        cancel_btn.clicked.connect(self.reject)
+        self.cancel_btn = QPushButton(tr("btn_cancel", self._lang))
+        self.cancel_btn.setObjectName("IconBtn")
+        self.cancel_btn.clicked.connect(self.reject)
 
         self.apply_btn = QPushButton("Switch Version" if self._lang == "en" else "Pindah Versi")
         self.apply_btn.setObjectName("PrimaryBtn")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply_switch)
 
-        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.apply_btn, 1)
         layout.addLayout(btn_row)
         root.addWidget(box)
 
+        self._reload_tags(initial=True)
+
+    def _reload_tags(self, initial: bool = False):
+        if self._is_switching:
+            return
+        if self._tags_worker and self._tags_worker.isRunning():
+            return
+        self.refresh_btn.setEnabled(False)
+        self.combo.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.status_lbl.setText(
+            "Refreshing tag list..." if self._lang == "en" else "Memuat ulang daftar tag..."
+        )
+        self.status_lbl.show()
+        if initial:
+            self.combo.clear()
+            self.combo.addItem("Loading versions..." if self._lang == "en" else "Memuat daftar versi...", "")
         self._tags_worker = _FetchTagsWorker(self._repo)
         self._tags_worker.done.connect(self._on_tags_loaded)
         self._tags_worker.start()
 
     def _on_tags_loaded(self, tags: list):
-        self.combo.clear()
-        if tags:
-            for t in tags:
-                if t.endswith("-beta-stable"):
-                    label = t[:-12] + " (beta stabil)"
-                elif t.endswith("-stable"):
-                    label = t[:-7] + " (stabil)"
-                else:
-                    label = t
-                self.combo.addItem(label, t)
-            self.combo.setEnabled(True)
-            self.apply_btn.setEnabled(True)
+        self._all_tags = list(tags or [])
+        self._tags_loaded = True
+        self.refresh_btn.setEnabled(not self._is_switching)
+        if self._all_tags:
+            self.status_lbl.setText(
+                f"Tag list updated ({len(self._all_tags)} tags)."
+                if self._lang == "en"
+                else f"Daftar tag diperbarui ({len(self._all_tags)} tag)."
+            )
+            self.status_lbl.show()
         else:
+            self.status_lbl.hide()
+        self._refresh_combo_items()
+
+    def _refresh_combo_items(self):
+        if not self._tags_loaded:
+            return
+        self.combo.clear()
+        if not self._all_tags:
             self.combo.addItem("No Git tags found" if self._lang == "en" else "Belum ada Git Tag", "")
             self.combo.setEnabled(False)
             self.apply_btn.setEnabled(False)
+            return
+
+        include_beta = self.beta_cb.isChecked()
+        visible = (
+            self._all_tags
+            if include_beta
+            else [t for t in self._all_tags if not _is_prerelease_tag(t)]
+        )
+        if not visible:
+            self.combo.addItem(
+                "No stable versions (check beta versions)"
+                if self._lang == "en"
+                else "Tidak ada versi stabil (centang versi beta)",
+                "",
+            )
+            self.combo.setEnabled(False)
+            self.apply_btn.setEnabled(False)
+            return
+
+        for t in visible:
+            if t.endswith("-beta-stable"):
+                label = t[:-12] + " (beta stabil)"
+            elif t.endswith("-stable"):
+                label = t[:-7] + " (stabil)"
+            else:
+                label = t
+            self.combo.addItem(label, t)
+        self.combo.setEnabled(not self._is_switching)
+        self.apply_btn.setEnabled(not self._is_switching)
+
+    def _set_controls_busy(self, busy: bool):
+        self._is_switching = busy
+        self.apply_btn.setEnabled(not busy)
+        self.cancel_btn.setEnabled(not busy)
+        self.close_btn.setEnabled(not busy)
+        self.refresh_btn.setEnabled(not busy)
+        self.combo.setEnabled(not busy)
+        self.beta_cb.setEnabled(not busy)
+
+    def _on_switch_progress(self, pct: int, msg: str):
+        self.progress_bar.setValue(max(0, min(100, int(pct))))
+        self.status_lbl.setText(msg)
+        self.status_lbl.show()
+
+    def _on_switch_finished(self, ok: bool, msg: str):
+        if ok:
+            self.progress_bar.setValue(100)
+            done_txt = (
+                "Done! Version updated. Restarting KLS..."
+                if self._lang == "en"
+                else "Selesai! Versi berhasil diperbarui. Memulai ulang KLS..."
+            )
+            self.status_lbl.setText(done_txt)
+            self.status_lbl.show()
+            spawn_relaunch_script()
+            QTimer.singleShot(1200, QApplication.quit)
+        else:
+            self.status_lbl.setText(msg)
+            self.status_lbl.show()
+            self._set_controls_busy(False)
+            self._refresh_combo_items()
 
     def done(self, result: int):
+        if self._is_switching and self._switch_worker and self._switch_worker.isRunning():
+            return
         if self._tags_worker and self._tags_worker.isRunning():
             self._tags_worker.wait(1500)
+        if self._switch_worker and self._switch_worker.isRunning():
+            self._switch_worker.wait(1500)
         super().done(result)
 
     def _apply_switch(self):
+        if self._is_switching:
+            return
         target = str(self.combo.currentData() or "").strip()
         if not target:
             return
         ans = QMessageBox.question(
             self,
             "Confirm Version Switch" if self._lang == "en" else "Konfirmasi Pindah Versi",
-            f"Switch KLS to {target} and restart?",
+            f"Switch KLS to {target} and restart?" if self._lang == "en" else f"Pindahkan KLS ke {target} dan mulai ulang?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if ans == QMessageBox.Yes:
-            run_version_switch_script(target, self._repo)
-            QApplication.quit()
+            self._set_controls_busy(True)
+            self.progress_bar.setValue(5)
+            self.progress_bar.show()
+            self.status_lbl.setText("Menyiapkan perpindahan versi...")
+            self.status_lbl.show()
+            self._switch_worker = VersionOperationWorker(
+                mode="switch",
+                target_tag=target,
+                repo=self._repo,
+            )
+            self._switch_worker.progress.connect(self._on_switch_progress)
+            self._switch_worker.finished_result.connect(self._on_switch_finished)
+            self._switch_worker.start()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

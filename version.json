@@ -1,5 +1,5 @@
 {
   "version": "0.2.7-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis uji coba v0.2.7-beta: Perbaikan warna dropdown daftar versi (QComboBox & popup) pada dialog Pilih Versi / Downgrade dengan QStyledItemDelegate agar kontras dan terbaca jelas di Mode Gelap & Mode Terang, serta penyempurnaan batas tunggu/verifikasi koneksi Client ke shared printer dan auto-aktif KeepPrintedJobs di Host."
+  "changelog": "Rilis uji coba v0.2.7-beta: Checkbox 'Sertakan versi beta' dan tombol Refresh untuk memuat ulang Git Tag dari remote GitHub tanpa freeze, progress bar 0-100% beserta keterangan tahap proses real-time saat upgrade/downgrade di Mode Gelap & Terang, serta perbaikan tema dropdown daftar versi (QComboBox & popup), koneksi printer Client, dan KeepPrintedJobs di Host."
 }
