@@ -8,3 +8,8 @@ dist/
 build/
 *.spec
 .DS_Store
+
+# Fondasi internal anti-AI-slop (disimpan di repo privat ai-dev-playbook)
+docs/PRD.md
+AGENTS.md
+.agents/
