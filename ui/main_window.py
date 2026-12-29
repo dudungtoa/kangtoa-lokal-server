@@ -29,12 +29,20 @@ class MainWindow(QWidget):
     config_update_requested = Signal(dict)
     relaunch_admin_requested = Signal()
 
-    def __init__(self, version_info: dict, config: dict = None, theme="dark", initial_pos=None):
+    def __init__(
+        self,
+        version_info: dict,
+        config: dict = None,
+        theme="dark",
+        initial_pos=None,
+        check_leftover_shares: bool = True,
+    ):
         super().__init__()
         self.version_info = version_info
         self._config = dict(config or {})
         self._theme = theme
         self._lang = "en" if str(self._config.get("language", "id")).lower().startswith("en") else "id"
+        self._is_relaunching = False
         self.speed_worker = None
         self._drag_offset = None
         self._badges = []
@@ -127,6 +135,9 @@ class MainWindow(QWidget):
             device_name=device_alias,
             theme=self._theme,
             lang=self._lang,
+            auto_unshare_on_exit=bool(self._config.get("auto_unshare_on_exit", True)),
+            prev_shared_printers=list(self._config.get("last_shared_printers") or []),
+            check_leftover_shares=check_leftover_shares,
             parent=self,
         )
         self.localsend_page = LocalSendPage(
@@ -151,6 +162,9 @@ class MainWindow(QWidget):
         self.printer_page.log_emitted.connect(self.append_log)
         self.printer_page.status_changed.connect(self.printer_status_changed.emit)
         self.printer_page.relaunch_admin_requested.connect(self.relaunch_admin_requested.emit)
+        self.printer_page.shared_printers_changed.connect(
+            lambda names: self._on_child_config_changed({"last_shared_printers": list(names)})
+        )
 
         self.localsend_page.log_emitted.connect(self.append_log)
         self.localsend_page.status_changed.connect(self.localsend_status_changed.emit)
@@ -184,22 +198,28 @@ class MainWindow(QWidget):
             lang=self._lang,
             theme=self._theme,
             focus_field=focus_field,
+            auto_unshare_on_exit=bool(self._config.get("auto_unshare_on_exit", True)),
             parent=self,
         )
         if dlg.exec():
             new_alias, new_branch, new_lang = dlg.get_values()
+            new_auto_unshare = dlg.get_auto_unshare()
             updates = {
                 "device_alias": new_alias,
                 "branch_name": new_branch,
                 "language": new_lang,
+                "auto_unshare_on_exit": new_auto_unshare,
             }
             self._config.update(updates)
             self.config_update_requested.emit(updates)
             self.localsend_page.update_alias(new_alias)
             self.printer_page.update_identity(new_alias, new_branch)
+            self.printer_page.set_auto_unshare(new_auto_unshare)
             self.apply_language(new_lang)
+            unshare_txt = "ON (Aman)" if new_auto_unshare else "OFF (Permanen)"
             self.append_log(
-                f"Pengaturan disimpan: Nama='{new_alias}' | Cabang='{new_branch}' | Bahasa='{new_lang.upper()}'"
+                f"Pengaturan disimpan: Nama='{new_alias}' | Cabang='{new_branch}' | "
+                f"Bahasa='{new_lang.upper()}' | Auto-Unshare='{unshare_txt}'"
             )
 
     def apply_language(self, lang: str):
@@ -482,6 +502,7 @@ class MainWindow(QWidget):
         self.append_log(f"Pembaruan ditemukan: v{update_info.get('version')}")
         dlg = UpdateDialog(update_info, self.version_info.get("version", "0.2.0-beta"), self._theme, self)
         if dlg.exec():
+            self._is_relaunching = True
             self.append_log("Pembaruan selesai. Memulai ulang KLS...")
             self.stop_background_services()
             spawn_relaunch_script()

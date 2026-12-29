@@ -16,6 +16,8 @@ DEFAULT_CONFIG = {
     "ping_target": "1.1.1.1",
     "ping_interval_sec": 3,
     "branch_name": "KANTOR-UTAMA",
+    "auto_unshare_on_exit": True,
+    "last_shared_printers": [],
     "speedtest_history": [],
 }
 
