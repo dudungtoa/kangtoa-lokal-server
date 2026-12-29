@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from core.config_manager import load_config, load_version_info, save_config
 from core.icon_helper import ensure_transparent_icons
 from core.ping_monitor import PingWorker
+from core.printer_manager import disable_multiple_host_sharing
 from core.single_instance import SingleInstanceGuard
 from core.updater import UpdateChecker
 from ui.help_drawer import OnboardingDialog
@@ -122,6 +123,7 @@ def run_gui():
         config=config,
         theme=current_theme,
         initial_pos=config.get("main_pos"),
+        check_leftover_shares=("--relaunch" not in sys.argv),
     )
     main_win.setWindowTitle(APP_DISPLAY_NAME)
     main_win.setWindowIcon(app_icon)
@@ -200,12 +202,31 @@ def run_gui():
         interval=config.get("ping_interval_sec", 3),
     )
     updater = UpdateChecker(version_info)
-    cleanup_state = {"done": False}
+    cleanup_state = {"done": False, "skip_unshare": False, "unshare_done": False}
+
+    def perform_auto_unshare_on_exit():
+        if cleanup_state["skip_unshare"] or cleanup_state["unshare_done"]:
+            return
+        if getattr(main_win, "_is_relaunching", False):
+            return
+        cleanup_state["unshare_done"] = True
+        cfg = load_config()
+        if not bool(cfg.get("auto_unshare_on_exit", True)):
+            return
+        active_shared = main_win.printer_page.get_active_shared_printers()
+        if not active_shared:
+            active_shared = list(cfg.get("last_shared_printers") or [])
+        if not active_shared:
+            return
+        res = disable_multiple_host_sharing(active_shared)
+        failed_names = [n for n, _ in (res.get("failed") or [])]
+        update_config_values({"last_shared_printers": failed_names})
 
     def cleanup_all():
         if cleanup_state["done"]:
             return
         cleanup_state["done"] = True
+        perform_auto_unshare_on_exit()
         single_instance.release()
         ping_worker.stop()
         if updater.isRunning():
@@ -216,6 +237,18 @@ def run_gui():
     def quit_app():
         cleanup_all()
         app.quit()
+
+    _orig_close_event = main_win.closeEvent
+
+    def _main_close_event(event):
+        if not getattr(main_win, "_is_relaunching", False):
+            cleanup_all()
+            _orig_close_event(event)
+            app.quit()
+            return
+        _orig_close_event(event)
+
+    main_win.closeEvent = _main_close_event
 
     def relaunch_as_admin():
         if os.name != "nt":
@@ -228,9 +261,10 @@ def run_gui():
             if os.path.exists(pyw):
                 py_exec = pyw
         ret = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", py_exec, f'"{script}" --relaunch', work_dir, 1
+            None, "runas", py_exec, f'"{script}" --relaunch --tab-printer', work_dir, 1
         )
         if ret > 32:
+            cleanup_state["skip_unshare"] = True
             quit_app()
         else:
             main_win.append_log("Permintaan akses Administrator dibatalkan.")
@@ -263,6 +297,8 @@ def run_gui():
     ping_worker.start()
 
     main_win.show()
+    if "--tab-printer" in sys.argv:
+        main_win.switch_tab(2)
     main_win.start_phase2_services()
 
     if config.get("first_run", True):

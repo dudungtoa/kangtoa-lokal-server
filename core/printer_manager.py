@@ -204,17 +204,38 @@ def detect_physical_printers() -> list:
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$pnpOk = $false; "
-        "$activeNames = @(); "
+        "$up = @(); "
+        "$pq = @(); "
         "try { "
-        "$allUsb = @(Get-PnpDevice -Class Printer -ErrorAction Stop | Where-Object { $_.InstanceId -like 'USBPRINT*' }); "
-        "$pnpOk = $true; "
-        "$activeNames = @($allUsb | Where-Object { $_.Status -eq 'OK' } | ForEach-Object { $_.FriendlyName.ToLower() }); "
+        "$pnpAll = @(Get-PnpDevice -Class Printer, PrintQueue -ErrorAction Stop); "
+        "$up = @($pnpAll | Where-Object { $_.InstanceId -like 'USBPRINT*' }); "
+        "$pq = @($pnpAll | Where-Object { $_.Class -eq 'PrintQueue' -or $_.InstanceId -like 'SWD\\PRINTENUM*' }); "
+        "$pnpOk = ($up.Count -gt 0 -or $pq.Count -gt 0); "
         "} catch { $pnpOk = $false }; "
-        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, PrinterStatus, WorkOffline, KeepPrintedJobs, "
+        "$cimMap = @{}; "
+        "try { "
+        "Get-CimInstance -ClassName Win32_Printer -ErrorAction Stop | ForEach-Object { $cimMap[[string]$_.Name] = $_ }; "
+        "} catch {}; "
+        "Get-Printer | Select-Object Name, PortName, Shared, ShareName, DriverName, WorkOffline, KeepPrintedJobs, "
+        "@{Name='PrinterStatus';Expression={[string]$_.PrinterStatus}}, "
+        "@{Name='CimWorkOffline';Expression={ $c = $cimMap[[string]$_.Name]; if ($null -ne $c) { [bool]$c.WorkOffline } else { $null } }}, "
+        "@{Name='CimPrinterStatus';Expression={ $c = $cimMap[[string]$_.Name]; if ($null -ne $c) { $c.PrinterStatus } else { $null } }}, "
+        "@{Name='DetectedErrorState';Expression={ $c = $cimMap[[string]$_.Name]; if ($null -ne $c) { $c.DetectedErrorState } else { $null } }}, "
         "@{Name='PhysOnline';Expression={ "
         "$p = [string]$_.PortName; "
         "if (-not $pnpOk -or ($p -notlike 'USB*' -and $p -notlike 'DOT4*')) { $true } "
-        "else { $n=$_.Name.ToLower(); [bool]($activeNames | Where-Object { $_ -like \"*$n*\" -or $n -like \"*$_*\" }) } "
+        "else { "
+        "$n = $_.Name.ToLower(); "
+        "$mUsb = @($up | Where-Object { $fn = [string]$_.FriendlyName; $fn -and ($fn.ToLower() -like \"*$n*\" -or $n -like \"*$($fn.ToLower())*\") }); "
+        "if ($mUsb.Count -gt 0) { "
+        "[bool]($mUsb | Where-Object { $_.Status -eq 'OK' -and ($null -eq $_.Present -or $_.Present -eq $true) }) "
+        "} else { "
+        "$mPq = @($pq | Where-Object { $fn = [string]$_.FriendlyName; $fn -and ($fn.ToLower() -eq $n -or $fn.ToLower() -like \"*$n*\" -or $n -like \"*$($fn.ToLower())*\") }); "
+        "if ($mPq.Count -gt 0) { "
+        "[bool]($mPq | Where-Object { $_.Status -eq 'OK' -and ($null -eq $_.Present -or $_.Present -eq $true) }) "
+        "} else { $false } "
+        "} "
+        "} "
         "}} | ConvertTo-Json -Compress"
     )
     try:
@@ -237,13 +258,31 @@ def detect_physical_printers() -> list:
         if not is_physical_printer(name, port):
             continue
         existing_share = str(item.get("ShareName") or "").strip()
-        work_offline = bool(item.get("WorkOffline", False))
+        cim_offline = item.get("CimWorkOffline")
+        work_offline = bool(cim_offline) if cim_offline is not None else bool(item.get("WorkOffline", False))
         raw_status = str(item.get("PrinterStatus") or "Normal").strip().lower()
         phys_online = bool(item.get("PhysOnline", True))
-        if (not phys_online) or work_offline or any(k in raw_status for k in ("offline", "power", "notavailable", "disconnected")):
+        try:
+            cim_status = int(item["CimPrinterStatus"]) if item.get("CimPrinterStatus") is not None else None
+        except (TypeError, ValueError):
+            cim_status = None
+        try:
+            detected_err = int(item["DetectedErrorState"]) if item.get("DetectedErrorState") is not None else None
+        except (TypeError, ValueError):
+            detected_err = None
+
+        # Win32_Printer: PrinterStatus 3=Idle, 4=Printing, 5=Warmup, 6=StoppedPrinting, 7=Offline;
+        # DetectedErrorState 0=Unknown/NoError, 2=NoError, 4=NoPaper, 6=NoToner, 7=DoorOpen, 8=Jammed, 9=Offline, 10=ServiceReq, 11=OutBinFull
+        is_cim_offline = (cim_status == 7) or (detected_err == 9)
+        is_cim_error = (cim_status == 6) or (detected_err in (4, 6, 7, 8, 10, 11))
+        is_cim_healthy = (not work_offline) and (cim_status in (3, 4, 5)) and (detected_err in (None, 0, 2))
+
+        if (not phys_online) or work_offline or is_cim_offline or any(k in raw_status for k in ("offline", "power", "notavailable", "disconnected")):
             hw_state = "offline"
-        elif any(k in raw_status for k in ("error", "jam", "paper", "toner", "door", "outof")):
+        elif is_cim_error or any(k in raw_status for k in ("error", "jam", "paper", "toner", "door", "outof")):
             hw_state = "error"
+        elif is_cim_healthy:
+            hw_state = "ready"
         else:
             hw_state = "ready"
         physical.append({
@@ -563,6 +602,409 @@ def disable_host_sharing(printer_name: str, progress_cb=None) -> dict:
         msg = f"Error menghentikan share '{printer_name}': {e}"
         emit(100, msg, msg)
         return {"ok": False, "logs": logs}
+
+
+def disable_multiple_host_sharing(printer_names: list) -> dict:
+    """Menghentikan sharing beberapa printer sekaligus secara cepat (dipakai saat keluar / pembersihan sisa End Task).
+
+    Mengembalikan {"ok": [nama...], "failed": [(nama, alasan)...]}.
+    """
+    result = {"ok": [], "failed": []}
+    names = [str(n).strip() for n in (printer_names or []) if str(n).strip()]
+    if not names or not is_windows():
+        return result
+    if not is_admin():
+        result["failed"] = [(n, "Butuh akses Administrator untuk menghentikan sharing.") for n in names]
+        return result
+
+    ps_list = ", ".join(f"'{_ps_quote(n)}'" for n in names)
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$names = @({ps_list}); "
+        "foreach ($n in $names) { "
+        "try { Set-Printer -Name $n -Shared $false -ErrorAction Stop; Write-Output ('OK|' + $n) } "
+        "catch { Write-Output ('ERR|' + $n + '|' + $_.Exception.Message) } "
+        "}"
+    )
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=15 + 4 * len(names),
+        )
+        for raw_line in (res.stdout or "").splitlines():
+            parts = raw_line.strip().split("|", 2)
+            if len(parts) >= 2 and parts[0] == "OK":
+                result["ok"].append(parts[1])
+            elif len(parts) >= 2 and parts[0] == "ERR":
+                result["failed"].append((parts[1], (parts[2] if len(parts) > 2 else "Gagal").strip()[:120]))
+        reported = set(result["ok"]) | {n for n, _ in result["failed"]}
+        for n in names:
+            if n not in reported:
+                err = (res.stderr or "").strip()[:120] or "Tidak ada respons dari Windows Spooler."
+                result["failed"].append((n, err))
+    except subprocess.TimeoutExpired:
+        for n in names:
+            if n not in result["ok"]:
+                result["failed"].append((n, "Melewati batas waktu saat menghentikan sharing."))
+    except Exception as e:
+        for n in names:
+            if n not in result["ok"]:
+                result["failed"].append((n, f"{type(e).__name__}: {str(e)[:120]}"))
+    return result
+
+
+def _set_public_networks_private(emit) -> list:
+    """Mengubah profil jaringan Windows yang berstatus Public menjadi Private (tanpa menyentuh Domain)."""
+    warnings = []
+    emit(12, "Memeriksa profil jaringan Windows (Public -> Private)...")
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$pub = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' }); "
+        "if ($pub.Count -eq 0) { Write-Output 'NONE'; exit 0 }; "
+        "foreach ($p in $pub) { "
+        "try { "
+        "Set-NetConnectionProfile -InterfaceIndex $p.InterfaceIndex -NetworkCategory Private -ErrorAction Stop; "
+        "Write-Output ('OK|' + $p.Name) "
+        "} catch { "
+        "Write-Output ('ERR|' + $p.Name + '|' + $_.Exception.Message) "
+        "} "
+        "}"
+    )
+    t0 = time.perf_counter()
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=20,
+        )
+        elapsed = round(time.perf_counter() - t0, 2)
+        changed = []
+        for raw_line in (res.stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line == "NONE":
+                emit(22, "Profil jaringan sudah Private/Domain.", f"Profil jaringan sudah sesuai (tidak ada profil Public, {elapsed} dtk).")
+                return warnings
+            parts = line.split("|", 2)
+            if len(parts) >= 2 and parts[0] == "OK":
+                changed.append(parts[1])
+            elif len(parts) >= 2 and parts[0] == "ERR":
+                err_txt = (parts[2] if len(parts) > 2 else "gagal diubah").strip()[:120]
+                warnings.append(f"Profil jaringan '{parts[1]}' gagal diubah ke Private: {err_txt}")
+        if changed:
+            emit(22, "Profil jaringan diubah ke Private.", f"Profil jaringan diubah ke Private ({', '.join(changed)}, {elapsed} dtk).")
+        elif warnings:
+            emit(22, "Peringatan profil jaringan.", f"Peringatan profil jaringan ({elapsed} dtk): {'; '.join(warnings)}")
+        elif res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()[:120] or "cmdlet tidak tersedia"
+            warnings.append(f"Pemeriksaan profil jaringan gagal: {err}")
+            emit(22, "Peringatan profil jaringan.", f"Peringatan profil jaringan: {err}")
+        else:
+            emit(22, "Profil jaringan sudah Private/Domain.", f"Tidak ada profil jaringan Public yang perlu diubah ({elapsed} dtk).")
+    except subprocess.TimeoutExpired:
+        msg = "Pemeriksaan profil jaringan melewati batas waktu 20 dtk."
+        warnings.append(msg)
+        emit(22, "Peringatan profil jaringan.", msg)
+    except Exception as e:
+        msg = f"Gagal mengatur profil jaringan Private: {type(e).__name__}: {str(e)[:120]}"
+        warnings.append(msg)
+        emit(22, "Peringatan profil jaringan.", msg)
+    return warnings
+
+
+def _enable_host_firewall_locale_safe(emit) -> list:
+    """Mengaktifkan Firewall File & Printer Sharing (locale-safe) + SMB TCP 445 + Discovery UDP."""
+    warnings = []
+    emit(28, "Mengaktifkan Firewall File & Printer Sharing...")
+    t0 = time.perf_counter()
+    group_ok = False
+    try:
+        ps_fw = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "try { Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28502' -ErrorAction Stop; Write-Output 'GROUP_OK' } "
+            "catch { Write-Output ('GROUP_ERR|' + $_.Exception.Message) }"
+        )
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_fw],
+            timeout=20,
+        )
+        for line in (res.stdout or "").splitlines():
+            if line.strip() == "GROUP_OK":
+                group_ok = True
+                break
+    except subprocess.TimeoutExpired:
+        warnings.append("Aktivasi grup Firewall locale-safe melewati batas waktu.")
+    except Exception as e:
+        warnings.append(f"Error aktivasi grup Firewall: {type(e).__name__}")
+
+    if group_ok:
+        emit(35, "Firewall File & Printer Sharing aktif.", "Grup Firewall File & Printer Sharing (@FirewallAPI.dll,-28502) berhasil diaktifkan.")
+    else:
+        try:
+            fw_group, _ = _run_timed([
+                "netsh", "advfirewall", "firewall", "set", "rule",
+                "group=File and Printer Sharing", "new", "enable=Yes",
+            ], timeout=12)
+            if fw_group.returncode == 0:
+                emit(35, "Firewall File & Printer Sharing aktif.", "Grup Firewall 'File and Printer Sharing' berhasil diaktifkan via netsh.")
+            elif _firewall_rule_exists("KLS Printer SMB TCP 445", "445"):
+                emit(35, "Firewall SMB TCP 445 sudah aktif.", "Aturan Firewall cadangan SMB TCP 445 sudah aktif.")
+            else:
+                fw_smb, _ = _run_timed([
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    "name=KLS Printer SMB TCP 445", "dir=in", "action=allow",
+                    "protocol=TCP", "localport=445", "profile=private",
+                ], timeout=10)
+                if fw_smb.returncode == 0:
+                    emit(35, "Firewall SMB TCP 445 aktif.", "Aturan Firewall cadangan SMB TCP 445 (profil Private) ditambahkan.")
+                else:
+                    msg = "Gagal membuka aturan Firewall File & Printer Sharing / SMB 445."
+                    warnings.append(msg)
+                    emit(35, "Peringatan Firewall SMB.", msg)
+        except Exception as e:
+            msg = f"Peringatan Firewall SMB: {type(e).__name__}: {str(e)[:120]}"
+            warnings.append(msg)
+            emit(35, "Peringatan Firewall SMB.", msg)
+
+    try:
+        if _firewall_rule_exists("KLS Printer Discovery UDP", str(DISCOVERY_PORT)):
+            elapsed = round(time.perf_counter() - t0, 2)
+            emit(42, f"Firewall UDP {DISCOVERY_PORT} sudah aktif.", f"Aturan Firewall UDP {DISCOVERY_PORT} sudah aktif ({elapsed} dtk).")
+        else:
+            fw_udp, _ = _run_timed([
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                "name=KLS Printer Discovery UDP", "dir=in", "action=allow",
+                "protocol=UDP", f"localport={DISCOVERY_PORT}", "profile=private",
+            ], timeout=10)
+            elapsed = round(time.perf_counter() - t0, 2)
+            if fw_udp.returncode == 0:
+                emit(42, f"Port UDP {DISCOVERY_PORT} dibuka.", f"Port Firewall Discovery UDP {DISCOVERY_PORT} dibuka ({elapsed} dtk).")
+            else:
+                msg = f"Gagal membuka port Firewall UDP {DISCOVERY_PORT}."
+                warnings.append(msg)
+                emit(42, "Peringatan Firewall UDP.", msg)
+    except Exception as e:
+        msg = f"Peringatan Firewall UDP: {type(e).__name__}: {str(e)[:120]}"
+        warnings.append(msg)
+        emit(42, "Peringatan Firewall UDP.", msg)
+
+    return warnings
+
+
+def _clear_physical_printers_offline_flag(physical_printers: list, emit) -> list:
+    """Menonaktifkan WorkOffline (Use Printer Offline) khusus printer fisik lokal."""
+    warnings = []
+    names = [str(p.get("name") or "").strip() for p in (physical_printers or []) if str(p.get("name") or "").strip()]
+    if not names:
+        emit(72, "Tidak ada printer fisik lokal.", "Tidak ada printer fisik lokal terdeteksi (pengecekan WorkOffline dilewati).")
+        return warnings
+
+    emit(65, f"Memeriksa status Offline pada {len(names)} printer fisik...")
+    ps_names = ", ".join(f"'{_ps_quote(n)}'" for n in names)
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$names = @({ps_names}); "
+        "$all = @(Get-CimInstance -ClassName Win32_Printer -ErrorAction Stop | Where-Object { $names -contains $_.Name }); "
+        "foreach ($p in $all) { "
+        "try { "
+        "if ($p.WorkOffline) { "
+        "Set-CimInstance -InputObject $p -Property @{WorkOffline=$false} -ErrorAction Stop; "
+        "Write-Output ('CLEARED|' + $p.Name) "
+        "} else { "
+        "Write-Output ('ONLINE|' + $p.Name) "
+        "} "
+        "} catch { "
+        "Write-Output ('ERR|' + $p.Name + '|' + $_.Exception.Message) "
+        "} "
+        "}"
+    )
+    t0 = time.perf_counter()
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=20 + 4 * len(names),
+        )
+        elapsed = round(time.perf_counter() - t0, 2)
+        cleared = []
+        online = []
+        for raw_line in (res.stdout or "").splitlines():
+            parts = raw_line.strip().split("|", 2)
+            if len(parts) >= 2 and parts[0] == "CLEARED":
+                cleared.append(parts[1])
+            elif len(parts) >= 2 and parts[0] == "ONLINE":
+                online.append(parts[1])
+            elif len(parts) >= 2 and parts[0] == "ERR":
+                err_txt = (parts[2] if len(parts) > 2 else "gagal diubah").strip()[:120]
+                warnings.append(f"Gagal hapus WorkOffline pada '{parts[1]}': {err_txt}")
+        if cleared:
+            emit(
+                72,
+                f"Status Offline dihapus pada {len(cleared)} printer.",
+                f"Flag WorkOffline dinonaktifkan pada {len(cleared)} printer fisik: {', '.join(cleared)} ({elapsed} dtk).",
+            )
+        elif warnings:
+            emit(72, "Peringatan hapus status Offline.", f"Peringatan WorkOffline ({elapsed} dtk): {'; '.join(warnings)}")
+        elif res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()[:120] or "gagal membaca Win32_Printer"
+            warnings.append(f"Gagal memeriksa status WorkOffline: {err}")
+            emit(72, "Peringatan hapus status Offline.", f"Peringatan WorkOffline: {err}")
+        else:
+            emit(
+                72,
+                "Semua printer fisik sudah Online.",
+                f"Seluruh printer fisik lokal ({len(online) or len(names)}) sudah tidak dalam mode WorkOffline ({elapsed} dtk).",
+            )
+    except subprocess.TimeoutExpired:
+        msg = "Pengecekan status WorkOffline melewati batas waktu."
+        warnings.append(msg)
+        emit(72, "Peringatan hapus status Offline.", msg)
+    except Exception as e:
+        msg = f"Gagal menghapus status WorkOffline: {type(e).__name__}: {str(e)[:120]}"
+        warnings.append(msg)
+        emit(72, "Peringatan hapus status Offline.", msg)
+    return warnings
+
+
+def setup_host_printer_environment(progress_cb=None) -> dict:
+    """Setup lingkungan Host Printer Windows dalam 1 klik tanpa men-share printer baru secara otomatis.
+
+    Tahapan:
+    1. Ubah profil jaringan Public -> Private (tanpa menyentuh Domain).
+    2. Aktifkan Firewall File & Printer Sharing (locale-safe) + SMB 445 + UDP Discovery.
+    3. Terapkan 6 kunci Registry anti-0x0000011b & kompatibilitas Windows 11 24H2 (termasuk RpcProtocols=7).
+    4. Hapus status WorkOffline ($false) khusus printer fisik lokal.
+    5. Pastikan KeepPrintedJobs=$true untuk printer fisik yang sudah dibagikan (Shared).
+    6. Restart layanan Print Spooler dan verifikasi status RUNNING.
+    """
+    logs = []
+    warnings = []
+    t_total = time.perf_counter()
+
+    def emit(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if progress_cb:
+            try:
+                progress_cb(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Setup Host Printer hanya berjalan di Windows."
+        emit(0, msg, msg)
+        return {"ok": False, "warnings": warnings, "logs": logs, "summary": msg}
+
+    if not is_admin():
+        msg = "Butuh akses Administrator untuk menjalankan Setup Host Printer 1-Klik."
+        emit(0, msg, msg)
+        return {"ok": False, "warnings": warnings, "logs": logs, "summary": msg}
+
+    emit(5, "Memulai Setup Host Printer 1-Klik...", "Validasi akses Administrator berhasil. Memulai Setup Host Printer 1-Klik.")
+
+    # 1. Profil jaringan Public -> Private
+    warnings.extend(_set_public_networks_private(emit))
+
+    # 2. Firewall locale-safe (@FirewallAPI.dll,-28502) + SMB 445 + UDP Discovery
+    warnings.extend(_enable_host_firewall_locale_safe(emit))
+
+    # 3. 6 Kunci Registry anti-0x0000011b & Windows 11 24H2
+    emit(48, "Menerapkan Registry anti-0x0000011b & Windows 11...")
+    reg_commands = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol", 1),
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcProtocols", 7),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
+    ]
+    t_reg = time.perf_counter()
+    reg_ok = 0
+    reg_changed = 0
+    for key_path, value_name, expected_val in reg_commands:
+        if _reg_dword_equals(key_path, value_name, expected_val):
+            reg_ok += 1
+            continue
+        try:
+            r = _run_cmd(
+                ["reg", "add", key_path, "/v", value_name, "/t", "REG_DWORD", "/d", str(expected_val), "/f"],
+                timeout=10,
+            )
+            if r.returncode == 0:
+                reg_ok += 1
+                reg_changed += 1
+            else:
+                err_txt = (r.stderr or r.stdout).strip()[:120]
+                warnings.append(f"Registry {value_name} gagal diperbarui: {err_txt}")
+                emit(54, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {err_txt}")
+        except Exception as e:
+            err_txt = f"{type(e).__name__}: {str(e)[:120]}"
+            warnings.append(f"Registry {value_name} gagal diperbarui: {err_txt}")
+            emit(54, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {err_txt}")
+
+    reg_elapsed = round(time.perf_counter() - t_reg, 2)
+    if reg_changed > 0:
+        emit(
+            60,
+            f"Registry diperbarui ({reg_ok}/{len(reg_commands)} kunci).",
+            f"Registry anti-0x0000011b & Win11 24H2 diterapkan ({reg_changed} diperbarui, {reg_ok}/{len(reg_commands)} sesuai, {reg_elapsed} dtk).",
+        )
+    else:
+        emit(
+            60,
+            f"Registry sudah sesuai ({reg_ok}/{len(reg_commands)} kunci).",
+            f"Seluruh Registry ({reg_ok}/{len(reg_commands)} kunci, termasuk RpcProtocols=7) sudah sesuai ({reg_elapsed} dtk).",
+        )
+
+    # 4. Hapus status WorkOffline khusus printer fisik lokal
+    physical_printers = detect_physical_printers()
+    warnings.extend(_clear_physical_printers_offline_flag(physical_printers, emit))
+
+    # 5. Pastikan KeepPrintedJobs=$true untuk printer fisik yang SUDAH berstatus Shared (tidak auto-share printer lain)
+    shared_printers = [p for p in physical_printers if p.get("shared")]
+    need_keep = [p["name"] for p in shared_printers if not p.get("keep_printed")]
+    if need_keep:
+        emit(76, f"Mengaktifkan KeepPrintedJobs pada {len(need_keep)} printer shared...")
+        kp_res = enable_keep_printed_jobs(need_keep)
+        ok_names = kp_res.get("ok") or []
+        fail_items = kp_res.get("failed") or []
+        if ok_names:
+            emit(
+                80,
+                "KeepPrintedJobs aktif pada printer shared.",
+                f"Cache Cetak Ulang (KeepPrintedJobs) diaktifkan pada: {', '.join(ok_names)}.",
+            )
+        for fname, ferr in fail_items:
+            msg = f"Gagal aktifkan KeepPrintedJobs pada '{fname}': {ferr}"
+            warnings.append(msg)
+            emit(80, "Peringatan KeepPrintedJobs.", msg)
+    elif shared_printers:
+        emit(80, "KeepPrintedJobs printer shared sudah aktif.", f"Cache Cetak Ulang (KeepPrintedJobs) sudah aktif pada {len(shared_printers)} printer shared.")
+    else:
+        emit(80, "Tidak ada printer shared (tidak auto-share).", "Belum ada printer berstatus Shared (Setup Host tidak men-share printer secara otomatis).")
+
+    # 6. Restart Print Spooler & verifikasi RUNNING
+    _restart_spooler(emit)
+    final_state = _get_spooler_state()
+    total_elapsed = round(time.perf_counter() - t_total, 2)
+
+    if final_state != "RUNNING":
+        summary = (
+            f"Setup Host selesai sebagian ({total_elapsed} dtk), namun layanan Print Spooler "
+            f"berstatus {final_state}. Coba jalankan layanan 'Print Spooler' di services.msc atau restart PC."
+        )
+        warnings.append(summary)
+        emit(100, summary, summary)
+        return {"ok": False, "warnings": warnings, "logs": logs, "summary": summary}
+
+    if warnings:
+        summary = (
+            f"Setup Host Printer selesai dalam {total_elapsed} dtk dengan {len(warnings)} peringatan "
+            "(cek tab Log untuk detail)."
+        )
+    else:
+        summary = f"Setup Host Printer 1-Klik selesai tanpa kendala ({total_elapsed} dtk)."
+    emit(100, summary, summary)
+    return {"ok": True, "warnings": warnings, "logs": logs, "summary": summary}
 
 
 def _is_printer_connected(host_ip: str, share_name: str) -> bool:

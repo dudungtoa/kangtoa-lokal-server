@@ -18,6 +18,32 @@ TRANSLATIONS = {
         "settings_lang": "BAHASA / LANGUAGE",
         "settings_save": "Simpan Pengaturan",
         "settings_reset": "Reset Bawaan",
+        "settings_auto_unshare_title": "PROTEKSI SHARING PRINTER",
+        "settings_auto_unshare_label": "Matikan Sharing Saat KLS Keluar",
+        "settings_auto_unshare_desc_on": "Aktif (Aman) — Sharing printer otomatis dimatikan saat KLS ditutup.",
+        "settings_auto_unshare_desc_off": "Nonaktif (Mode Permanen) — Printer tetap terbuka di LAN walau KLS ditutup.",
+        "unshare_confirm_title": "Matikan Proteksi Sharing Otomatis?",
+        "unshare_confirm_body": (
+            "Anda akan menonaktifkan proteksi 'Matikan Sharing Saat KLS Keluar'.\n\n"
+            "Keuntungan (Mode Permanen):\n"
+            "• Tidak perlu membuka KLS atau klik Share ulang setiap komputer dinyalakan; "
+            "client bisa langsung cetak kapan saja.\n\n"
+            "Risiko Keamanan:\n"
+            "• Printer tetap terbuka di jaringan lokal meski aplikasi KLS ditutup, "
+            "sehingga perangkat lain di Wi-Fi/LAN yang sama bisa mengaksesnya tanpa pengawasan.\n\n"
+            "Tetap ingin mematikan proteksi ini?"
+        ),
+        "unshare_confirm_keep": "Batal (Tetap Aman)",
+        "unshare_confirm_disable": "Ya, Matikan Proteksi",
+        "leftover_share_title": "Sisa Sharing Printer Terdeteksi",
+        "leftover_share_body": (
+            "Printer berikut masih berstatus Shared dari sesi sebelumnya yang tertutup tidak normal "
+            "(misalnya End Task / listrik padam):\n\n{printers}\n\n"
+            "Karena proteksi 'Matikan Sharing Saat KLS Keluar' aktif, apakah ingin mematikan "
+            "sharing tersebut sekarang?"
+        ),
+        "leftover_share_clean": "Matikan Sharing Sekarang",
+        "leftover_share_keep": "Biarkan Aktif",
         "printer_section": "SHARING PRINTER OTOMATIS",
         "printer_host_list": "PRINTER FISIK LOKAL (MODE HOST)",
         "printer_client_list": "HOST PRINTER DI JARINGAN (MODE CLIENT)",
@@ -28,6 +54,9 @@ TRANSLATIONS = {
         "printer_connect": "Sambung",
         "printer_scan": "↻ Pindai Ulang",
         "printer_guide_client": "Panduan Cetak Client",
+        "printer_host_setup": "Setup Host 1-Klik",
+        "printer_host_setup_tip": "Atur otomatis jaringan Private, Firewall, Registry anti-0x0000011b, hapus Offline, dan Restart Spooler",
+        "printer_host_setup_help_tip": "Panduan singkat tentang Setup Host 1-Klik",
         "job_pause": "Jeda",
         "job_resume": "Lanjut",
         "job_cancel": "Batal",
@@ -75,6 +104,31 @@ TRANSLATIONS = {
         "settings_lang": "LANGUAGE / BAHASA",
         "settings_save": "Save Settings",
         "settings_reset": "Reset Default",
+        "settings_auto_unshare_title": "PRINTER SHARING PROTECTION",
+        "settings_auto_unshare_label": "Stop Sharing When KLS Exits",
+        "settings_auto_unshare_desc_on": "On (Safe) — Printer sharing stops automatically when KLS closes.",
+        "settings_auto_unshare_desc_off": "Off (Permanent Mode) — Printers remain shared on LAN even when KLS is closed.",
+        "unshare_confirm_title": "Disable Automatic Sharing Protection?",
+        "unshare_confirm_body": (
+            "You are about to disable 'Stop Sharing When KLS Exits'.\n\n"
+            "Benefit (Permanent Mode):\n"
+            "• No need to open KLS or click Share again after every reboot; "
+            "clients can print anytime.\n\n"
+            "Security Risk:\n"
+            "• Printers stay open on the local network even when KLS is closed, "
+            "so other devices on the same Wi-Fi/LAN can access them unsupervised.\n\n"
+            "Do you still want to disable this protection?"
+        ),
+        "unshare_confirm_keep": "Cancel (Stay Safe)",
+        "unshare_confirm_disable": "Yes, Disable Protection",
+        "leftover_share_title": "Leftover Shared Printers Detected",
+        "leftover_share_body": (
+            "The following printers are still shared from a previous session that closed unexpectedly "
+            "(e.g. End Task / power loss):\n\n{printers}\n\n"
+            "Because 'Stop Sharing When KLS Exits' is ON, would you like to stop sharing them now?"
+        ),
+        "leftover_share_clean": "Stop Sharing Now",
+        "leftover_share_keep": "Keep Active",
         "printer_section": "AUTOMATIC PRINTER SHARING",
         "printer_host_list": "LOCAL PHYSICAL PRINTERS (HOST MODE)",
         "printer_client_list": "NETWORK PRINTER HOSTS (CLIENT MODE)",
@@ -85,6 +139,9 @@ TRANSLATIONS = {
         "printer_connect": "Connect",
         "printer_scan": "↻ Rescan",
         "printer_guide_client": "Client Print Guide",
+        "printer_host_setup": "1-Click Host Setup",
+        "printer_host_setup_tip": "Auto-configure Private network, Firewall, anti-0x0000011b Registry, clear Offline status, and Restart Spooler",
+        "printer_host_setup_help_tip": "Quick guide for 1-Click Host Setup",
         "job_pause": "Pause",
         "job_resume": "Resume",
         "job_cancel": "Cancel",

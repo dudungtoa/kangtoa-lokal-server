@@ -1,5 +1,5 @@
 {
-  "version": "0.2.7-beta",
+  "version": "0.2.8-beta",
   "repo": "dudungtoa/kangtoa-lokal-server",
-  "changelog": "Rilis uji coba v0.2.7-beta: Checkbox 'Sertakan versi beta' dan tombol Refresh untuk memuat ulang Git Tag dari remote GitHub tanpa freeze, progress bar 0-100% beserta keterangan tahap proses real-time saat upgrade/downgrade di Mode Gelap & Terang, serta perbaikan tema dropdown daftar versi (QComboBox & popup), koneksi printer Client, dan KeepPrintedJobs di Host."
+  "changelog": "Rilis Uji Coba v0.2.8-beta:\n• Fitur Baru — Setup Host 1-Klik + panduan (?): otomatis atur jaringan Private, Firewall, Registry anti-0x0000011b (Win11 24H2), hapus status Offline, dan Restart Spooler.\n• Fitur Baru — Toggle 'Matikan Sharing Saat KLS Keluar' (default ON) di Pengaturan lengkap dengan dialog konfirmasi risiko & deteksi pembersihan sisa share akibat End Task.\n• UI — Pinned Header tab Printer agar kartu ringkasan, tombol aksi, dan progress bar tetap menempel saat di-scroll.\n• UI — Modal Pengaturan KLS kini memakai latar solid + backdrop gelap tipis agar teks di belakang tidak menembus.\n• Fix — Perbaikan deteksi status READY/OFFLINE printer USB Windows 11 berbasis PrintQueue & USBPRINT (Present/OK).\n• Installer — Penambahan setup.ps1 (1 baris PowerShell + OpenSSL) dan perbaikan stabilitas pip di install.bat."
 }

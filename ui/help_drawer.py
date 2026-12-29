@@ -41,9 +41,11 @@ HELP_CONTENT = {
         "body_id": (
             "MODE HOST (Laptop yang dicolok kabel USB printer):\n"
             "1. Klik 'Jalankan sebagai Admin' jika lencana masih NON-ADMIN.\n"
-            "2. Klik 'Share' pada printer fisik yang ingin dibagikan ke kantor.\n"
-            "3. Gunakan tombol 'Stop Share' untuk menghentikan akses printer sementara jika ada kendala.\n"
-            "4. Di bagian Antrian Cetak (Print Queue), Host berperan sebagai Superadmin dan bisa "
+            "2. Gunakan tombol 'Setup Host 1-Klik' saat pindah PC Host atau setelah Windows Update untuk "
+            "otomatis mengatur jaringan Private, Firewall, Registry anti-0x0000011b, hapus status Offline, dan Restart Spooler.\n"
+            "3. Klik 'Share' pada printer fisik yang ingin dibagikan ke kantor.\n"
+            "4. Gunakan tombol 'Stop Share' untuk menghentikan akses printer sementara jika ada kendala.\n"
+            "5. Di bagian Antrian Cetak (Print Queue), Host berperan sebagai Superadmin dan bisa "
             "Jeda, Lanjut, Batal, atau Ulangi (Restart) dokumen dari perangkat mana pun.\n\n"
             "MODE CLIENT (Laptop lain di Wi-Fi yang sama):\n"
             "1. Tunggu nama Host muncul di bagian bawah, lalu klik 'Sambung' satu kali.\n\nTIPS PENTING SAAT CETAK DARI BROWSER (Chrome / Edge):\n1. Tekan Ctrl + P pada halaman yang ingin dicetak.\n2. Pada kolom Destination, jika printer KLS belum muncul di daftar awal, klik 'See more...' (Lihat selengkapnya).\n3. Pilih printer yang berawalan 'KLS-' dan memuat IP Host (contoh: KLS-... on 192.168.1.8).\n4. Langkah ini hanya perlu dilakukan 1 kali saja; selanjutnya browser akan mengingatnya.\n"
@@ -53,12 +55,48 @@ HELP_CONTENT = {
         "body_en": (
             "HOST MODE (Laptop physically connected to USB printers):\n"
             "1. Click 'Run as Admin' if the badge still says NON-ADMIN.\n"
-            "2. Click 'Share' on each physical printer you want to share on the LAN.\n"
-            "3. Click 'Stop Share' anytime you need to temporarily disable sharing.\n"
-            "4. In Print Queue, the Host acts as Superadmin and can Pause, Resume, Cancel, or Restart any job.\n\n"
+            "2. Use '1-Click Host Setup' when switching Host PCs or after Windows Updates to automatically "
+            "configure Private network, Firewall, anti-0x0000011b Registry, clear Offline status, and Restart Spooler.\n"
+            "3. Click 'Share' on each physical printer you want to share on the LAN.\n"
+            "4. Click 'Stop Share' anytime you need to temporarily disable sharing.\n"
+            "5. In Print Queue, the Host acts as Superadmin and can Pause, Resume, Cancel, or Restart any job.\n\n"
             "CLIENT MODE (Other laptops on the same Wi-Fi):\n"
             "1. Wait for the Host printer to appear below, then click 'Connect' once.\n"
             "2. Click 'Client Print Guide' in the Printer tab for step-by-step printing instructions."
+        ),
+    },
+    "host_setup": {
+        "title_id": "Panduan Setup Host 1-Klik",
+        "title_en": "1-Click Host Setup Guide",
+        "body_id": (
+            "FUNGSI TOMBOL INI:\n"
+            "Perbaikan otomatis agar komputer ini siap berbagi printer ke laptop lain "
+            "di Wi-Fi/LAN kantor, tanpa Anda perlu membuka pengaturan Windows yang rumit "
+            "(sangat berguna saat pindah komputer Host atau setelah Windows Update).\n\n"
+            "5 LANGKAH YANG DIKERJAKAN OTOMATIS:\n"
+            "1. Membuka jalur jaringan Private agar komputer lain bisa menemukan Host ini.\n"
+            "2. Membuka pintu Firewall Windows untuk berbagi file & printer.\n"
+            "3. Memperbaiki izin Windows anti-error 0x0000011b (termasuk kompatibilitas Windows 11).\n"
+            "4. Membangunkan printer fisik yang tersangkut di mode Offline (Use Printer Offline).\n"
+            "5. Menyegarkan layanan cetak (Print Spooler) agar antrian cetak kembali lancar.\n\n"
+            "CATATAN PENTING:\n"
+            "Tombol ini TIDAK otomatis membagikan (Share) printer Anda. Setelah selesai, "
+            "Anda tetap bebas memilih printer mana saja yang ingin dibagikan lewat tombol 'Share'."
+        ),
+        "body_en": (
+            "WHAT THIS BUTTON DOES:\n"
+            "Automatically prepares this PC to share printers with other laptops on your office "
+            "Wi-Fi/LAN without manually digging into complex Windows settings "
+            "(great when switching Host PCs or after Windows Updates).\n\n"
+            "5 AUTOMATIC STEPS:\n"
+            "1. Switches Public network profile to Private so other PCs can find this Host.\n"
+            "2. Opens Windows Firewall rules for File & Printer Sharing.\n"
+            "3. Applies Windows permissions to prevent error 0x0000011b (including Windows 11 compatibility).\n"
+            "4. Wakes up physical printers stuck in Offline mode (Use Printer Offline).\n"
+            "5. Restarts the Print Spooler service so print queues run smoothly.\n\n"
+            "IMPORTANT NOTE:\n"
+            "This button does NOT automatically share your printers. You stay in full control "
+            "to pick which printers to share using the 'Share' button."
         ),
     },
     "printer_client": {

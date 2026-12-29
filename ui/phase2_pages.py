@@ -22,6 +22,7 @@ from core.printer_manager import (
     detect_connected_network_printers,
     detect_physical_printers,
     disable_host_sharing,
+    disable_multiple_host_sharing,
     disconnect_shared_printer,
     enable_host_sharing,
     enable_keep_printed_jobs,
@@ -29,6 +30,7 @@ from core.printer_manager import (
     get_print_jobs,
     is_admin,
     is_windows,
+    setup_host_printer_environment,
 )
 from datetime import datetime
 from ui.help_drawer import HelpDialog
@@ -177,6 +179,28 @@ class DisableShareWorker(QThread):
         self.done.emit(res)
 
 
+class HostSetupWorker(QThread):
+    progress = Signal(int, str, str)
+    done = Signal(dict)
+
+    def run(self):
+        res = setup_host_printer_environment(
+            progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        )
+        self.done.emit(res)
+
+
+class UnshareBatchWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, printer_names: list):
+        super().__init__()
+        self.printer_names = list(printer_names)
+
+    def run(self):
+        self.done.emit(disable_multiple_host_sharing(self.printer_names))
+
+
 class ConnectPrinterWorker(QThread):
     progress = Signal(int, str, str)
     done = Signal(dict)
@@ -307,6 +331,7 @@ class PrinterPage(QWidget):
     log_emitted = Signal(str)
     status_changed = Signal(bool, str)
     relaunch_admin_requested = Signal()
+    shared_printers_changed = Signal(list)
 
     def __init__(
         self,
@@ -314,6 +339,9 @@ class PrinterPage(QWidget):
         device_name: str = "",
         theme: str = "dark",
         lang: str = "id",
+        auto_unshare_on_exit: bool = True,
+        prev_shared_printers: list = None,
+        check_leftover_shares: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -321,6 +349,9 @@ class PrinterPage(QWidget):
         self._lang = lang
         self._branch_name = (branch_name or "KANTOR-UTAMA").strip()
         self._device_name = (device_name or socket.gethostname()).strip()
+        self._auto_unshare_on_exit = bool(auto_unshare_on_exit)
+        self._pending_leftover_shares = list(prev_shared_printers or []) if check_leftover_shares else []
+        self._last_reported_shared = None
         self._local_printers = []
         self._remote_hosts = []
         self._connected_net_printers = []
@@ -329,6 +360,7 @@ class PrinterPage(QWidget):
         self._net_printers_worker = None
         self._batch_job_worker = None
         self._keep_jobs_worker = None
+        self._unshare_batch_worker = None
         self._keep_jobs_attempted = set()
         self._seen_job_ids = set()
         self._spooler_job_keys = set()
@@ -345,6 +377,7 @@ class PrinterPage(QWidget):
         self._detect_worker = None
         self._share_worker = None
         self._disable_worker = None
+        self._host_setup_worker = None
         self._connect_worker = None
         self._queue_worker = None
         self._job_worker = None
@@ -367,6 +400,12 @@ class PrinterPage(QWidget):
         if self._broadcaster and self._broadcaster.isRunning():
             self._broadcaster.update_identity(self._device_name, self._branch_name)
 
+    def set_auto_unshare(self, enabled: bool):
+        self._auto_unshare_on_exit = bool(enabled)
+
+    def get_active_shared_printers(self) -> list:
+        return [p["name"] for p in self._local_printers if p.get("shared") and p.get("name")]
+
     def apply_language(self, lang: str):
         self._lang = lang
         self.section_lbl.setText(tr("printer_section", lang))
@@ -375,6 +414,10 @@ class PrinterPage(QWidget):
         self.queue_title_lbl.setText(tr("printer_queue_title", lang))
         self.scan_btn.setText(tr("printer_scan", lang))
         self.guide_client_btn.setText(tr("printer_guide_client", lang))
+        if not (self._busy and self._busy_target == ("host_setup", "all")):
+            self.host_setup_btn.setText(tr("printer_host_setup", lang))
+        self.host_setup_btn.setToolTip(tr("printer_host_setup_tip", lang))
+        self.host_setup_help_btn.setToolTip(tr("printer_host_setup_help_tip", lang))
         self._render_host_cards()
         self._render_client_cards()
         self._render_queue_cards()
@@ -424,11 +467,15 @@ class PrinterPage(QWidget):
         btn_row.setSpacing(6)
         self.scan_btn = QPushButton(tr("printer_scan", self._lang))
         self.scan_btn.setObjectName("IconBtn")
+        self.scan_btn.setMinimumHeight(28)
+        self.scan_btn.setCursor(Qt.PointingHandCursor)
         self.scan_btn.clicked.connect(self.refresh_printers)
         btn_row.addWidget(self.scan_btn)
 
         self.guide_client_btn = QPushButton(tr("printer_guide_client", self._lang))
         self.guide_client_btn.setObjectName("IconBtn")
+        self.guide_client_btn.setMinimumHeight(28)
+        self.guide_client_btn.setCursor(Qt.PointingHandCursor)
         self.guide_client_btn.clicked.connect(
             lambda: HelpDialog("printer_client", self._theme, self, lang=self._lang).exec()
         )
@@ -436,19 +483,44 @@ class PrinterPage(QWidget):
 
         self.compact_btn = QPushButton("Mode Ringkas")
         self.compact_btn.setObjectName("IconBtn")
+        self.compact_btn.setMinimumHeight(28)
+        self.compact_btn.setCursor(Qt.PointingHandCursor)
         self.compact_btn.setCheckable(True)
         self.compact_btn.clicked.connect(self._toggle_compact_mode)
         btn_row.addWidget(self.compact_btn)
+        btn_row.addStretch()
+        s_lay.addLayout(btn_row)
+
+        # Baris aksi pinned: Setup Host 1-Klik + ikon panduan (?) + tombol Admin bila Non-Admin
+        setup_row = QHBoxLayout()
+        setup_row.setSpacing(6)
+        self.host_setup_btn = QPushButton(tr("printer_host_setup", self._lang))
+        self.host_setup_btn.setObjectName("PrimaryBtn")
+        self.host_setup_btn.setMinimumHeight(28)
+        self.host_setup_btn.setCursor(Qt.PointingHandCursor)
+        self.host_setup_btn.setToolTip(tr("printer_host_setup_tip", self._lang))
+        self.host_setup_btn.clicked.connect(self._run_host_setup)
+        setup_row.addWidget(self.host_setup_btn)
+
+        self.host_setup_help_btn = QPushButton("?")
+        self.host_setup_help_btn.setObjectName("HelpBtn")
+        self.host_setup_help_btn.setCursor(Qt.PointingHandCursor)
+        self.host_setup_help_btn.setToolTip(tr("printer_host_setup_help_tip", self._lang))
+        self.host_setup_help_btn.clicked.connect(
+            lambda: HelpDialog("host_setup", self._theme, self, lang=self._lang).exec()
+        )
+        setup_row.addWidget(self.host_setup_help_btn)
+        setup_row.addStretch()
 
         if is_windows() and not is_admin():
             self.admin_btn = QPushButton("Admin")
-            self.admin_btn.setObjectName("PrimaryBtn")
+            self.admin_btn.setObjectName("IconBtn")
+            self.admin_btn.setMinimumHeight(28)
+            self.admin_btn.setCursor(Qt.PointingHandCursor)
             self.admin_btn.setToolTip("Jalankan sebagai Administrator")
             self.admin_btn.clicked.connect(self.relaunch_admin_requested.emit)
-            btn_row.addWidget(self.admin_btn)
-        else:
-            btn_row.addStretch()
-        s_lay.addLayout(btn_row)
+            setup_row.addWidget(self.admin_btn)
+        s_lay.addLayout(setup_row)
 
         self.action_status = QLabel("Siap mengelola printer fisik dan antrian cetak.")
         self.action_status.setObjectName("InfoText")
@@ -550,6 +622,8 @@ class PrinterPage(QWidget):
             self._detect_worker,
             self._share_worker,
             self._disable_worker,
+            self._host_setup_worker,
+            self._unshare_batch_worker,
             self._connect_worker,
             self._disconnect_worker,
             self._net_printers_worker,
@@ -590,6 +664,7 @@ class PrinterPage(QWidget):
     def _disconnect_host(self, matched_name: str):
         self._busy = True
         self._busy_target = ("disconnect", matched_name)
+        self.host_setup_btn.setEnabled(False)
         self.action_status.setText(f"Memutus koneksi dari {matched_name}...")
         self._render_client_cards()
         self._disconnect_worker = DisconnectPrinterWorker(matched_name)
@@ -612,6 +687,7 @@ class PrinterPage(QWidget):
             show_toast("Koneksi Diputuskan", result.get("msg") or "Koneksi diputus.", accent="#F59E0B", theme=self._theme)
         self._busy = False
         self._busy_target = None
+        self.host_setup_btn.setEnabled(True)
         msg = result.get("msg") or "Proses putus koneksi selesai."
         self.action_status.setText(msg)
         self.log_emitted.emit(msg)
@@ -651,6 +727,75 @@ class PrinterPage(QWidget):
         self._poll_queues()
         self._emit_pill_status()
         self._ensure_keep_printed_jobs()
+
+        shared_names = [p["name"] for p in shared if p.get("name")]
+        if self._pending_leftover_shares:
+            prev_set = set(self._pending_leftover_shares)
+            self._pending_leftover_shares = []
+            leftover = [n for n in shared_names if n in prev_set]
+            if self._auto_unshare_on_exit and leftover:
+                QTimer.singleShot(250, lambda items=leftover: self._prompt_leftover_shares(items))
+            elif shared_names != self._last_reported_shared:
+                self._last_reported_shared = list(shared_names)
+                self.shared_printers_changed.emit(list(shared_names))
+        elif shared_names != self._last_reported_shared:
+            self._last_reported_shared = list(shared_names)
+            self.shared_printers_changed.emit(list(shared_names))
+
+    def _prompt_leftover_shares(self, leftover_names: list):
+        if not leftover_names or not self._auto_unshare_on_exit:
+            return
+        names_bullet = "\n".join(f"• {n}" for n in leftover_names)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(tr("leftover_share_title", self._lang))
+        box.setText(tr("leftover_share_body", self._lang).format(printers=names_bullet))
+        box.setStyleSheet(get_theme_qss(self._theme))
+        btn_clean = box.addButton(tr("leftover_share_clean", self._lang), QMessageBox.AcceptRole)
+        btn_keep = box.addButton(tr("leftover_share_keep", self._lang), QMessageBox.RejectRole)
+        btn_clean.setCursor(Qt.PointingHandCursor)
+        btn_keep.setCursor(Qt.PointingHandCursor)
+        box.setDefaultButton(btn_clean)
+        box.exec()
+        if box.clickedButton() == btn_clean:
+            if not is_admin() and is_windows():
+                self.log_emitted.emit("Butuh akses Administrator untuk mematikan sisa sharing printer dari sesi sebelumnya.")
+                self.relaunch_admin_requested.emit()
+                return
+            self._busy = True
+            self._busy_target = ("unshare_batch", "leftover")
+            self.scan_btn.setEnabled(False)
+            self.host_setup_btn.setEnabled(False)
+            self.action_status.setText(f"Mematikan sisa sharing pada {len(leftover_names)} printer...")
+            self._render_host_cards()
+            self._unshare_batch_worker = UnshareBatchWorker(leftover_names)
+            self._unshare_batch_worker.done.connect(self._on_leftover_unshare_done)
+            self._unshare_batch_worker.start()
+        else:
+            current_shared = self.get_active_shared_printers()
+            self._last_reported_shared = list(current_shared)
+            self.shared_printers_changed.emit(list(current_shared))
+            self.log_emitted.emit("Pengguna memilih membiarkan sisa sharing printer tetap aktif.")
+
+    def _on_leftover_unshare_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        self.scan_btn.setEnabled(True)
+        self.host_setup_btn.setEnabled(True)
+        ok_list = list(result.get("ok") or [])
+        fail_list = list(result.get("failed") or [])
+        if ok_list:
+            msg = f"Sisa sharing dari sesi sebelumnya berhasil dimatikan ({', '.join(ok_list)})."
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            show_toast("Sisa Sharing Dibersihkan", msg, accent="#16A34A", theme=self._theme)
+        if fail_list:
+            detail = "; ".join(f"{n} ({e})" for n, e in fail_list)
+            msg = f"Sebagian sisa sharing gagal dimatikan: {detail}"
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            show_toast("Pembersihan Sharing Sebagian Gagal", msg, accent="#F59E0B", theme=self._theme)
+        self.refresh_printers()
 
     def _ensure_keep_printed_jobs(self):
         """Otomatis aktifkan KeepPrintedJobs pada printer shared yang belum aktif (senyap, sekali per printer per sesi)."""
@@ -843,6 +988,8 @@ class PrinterPage(QWidget):
             self.status_changed.emit(False, "Printer: Siap (belum ada share aktif)")
 
     def _render_host_cards(self):
+        if hasattr(self, "host_setup_btn"):
+            self.host_setup_btn.setEnabled(not self._busy)
         _clear_layout(self.host_list_layout)
         if not self._local_printers:
             card = QFrame()
@@ -1478,6 +1625,105 @@ class PrinterPage(QWidget):
         self._render_host_cards()
         self._render_client_cards()
         self._refresh_connected_net_printers_async()
+
+    def _run_host_setup(self):
+        if self._busy:
+            return
+        if not is_windows():
+            msg = "Setup Host Printer 1-Klik hanya berjalan di Windows."
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+            return
+
+        if not is_admin():
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Information)
+            box.setWindowTitle("Butuh Akses Administrator")
+            box.setText(
+                "Setup Host Printer 1-Klik memerlukan hak akses Administrator (UAC) untuk mengatur "
+                "profil jaringan Private, Firewall Windows, Registry anti-0x0000011b, menghapus status Offline, "
+                "dan me-restart layanan Print Spooler.\n\n"
+                "Jalankan ulang KLS sebagai Administrator sekarang? (Akan langsung terbuka di tab Printer)"
+            )
+            box.setStyleSheet(get_theme_qss(self._theme))
+            btn_admin = box.addButton("Jalankan sebagai Admin", QMessageBox.AcceptRole)
+            btn_cancel = box.addButton("Batal", QMessageBox.RejectRole)
+            btn_admin.setCursor(Qt.PointingHandCursor)
+            btn_cancel.setCursor(Qt.PointingHandCursor)
+            box.setDefaultButton(btn_admin)
+            box.exec()
+            if box.clickedButton() == btn_admin:
+                self.log_emitted.emit("Meminta elevasi Administrator (UAC) untuk Setup Host Printer...")
+                self.relaunch_admin_requested.emit()
+            return
+
+        active_count = sum(len(jobs) for jobs in self._local_queues.values() if jobs)
+        if active_count > 0:
+            warn_box = QMessageBox(self)
+            warn_box.setIcon(QMessageBox.Warning)
+            warn_box.setWindowTitle("Antrian Cetak Sedang Aktif")
+            warn_box.setText(
+                f"Saat ini masih ada {active_count} dokumen aktif di antrian cetak lokal.\n"
+                "Restart Print Spooler dapat menghentikan sementara cetakan yang sedang berlangsung.\n\n"
+                "Tetap lanjutkan Setup Host 1-Klik sekarang?"
+            )
+            warn_box.setStyleSheet(get_theme_qss(self._theme))
+            btn_yes = warn_box.addButton("Lanjutkan", QMessageBox.AcceptRole)
+            btn_no = warn_box.addButton("Batal", QMessageBox.RejectRole)
+            btn_yes.setCursor(Qt.PointingHandCursor)
+            btn_no.setCursor(Qt.PointingHandCursor)
+            warn_box.setDefaultButton(btn_no)
+            warn_box.exec()
+            if warn_box.clickedButton() != btn_yes:
+                return
+
+        self._busy = True
+        self._busy_target = ("host_setup", "all")
+        self._progress_state = "running"
+        self.scan_btn.setEnabled(False)
+        self.host_setup_btn.setEnabled(False)
+        self.host_setup_btn.setText("Memproses...")
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
+        self.progress_bar.setValue(5)
+        self.progress_bar.show()
+        self._render_host_cards()
+        self._render_client_cards()
+        self.action_status.setText("[5%] Menjalankan Setup Host Printer 1-Klik...")
+        self.log_emitted.emit("Memulai Setup Host Printer 1-Klik...")
+
+        self._host_setup_worker = HostSetupWorker()
+        self._host_setup_worker.progress.connect(self._on_worker_progress)
+        self._host_setup_worker.done.connect(self._on_host_setup_done)
+        self._host_setup_worker.start()
+
+    def _on_host_setup_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
+        self.host_setup_btn.setEnabled(True)
+        self.scan_btn.setEnabled(True)
+
+        summary = result.get("summary") or (result.get("logs") or ["Setup Host Printer selesai."])[-1]
+        warnings = result.get("warnings") or []
+
+        if result.get("ok"):
+            self._progress_state = "ok"
+            self.progress_bar.setValue(100)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
+            self.action_status.setText(f"[100%] {summary}")
+            show_toast(
+                "Setup Host Printer Selesai",
+                summary,
+                accent="#F59E0B" if warnings else "#16A34A",
+                theme=self._theme,
+            )
+        else:
+            self._progress_state = "error"
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
+            self.action_status.setText(summary)
+            show_toast("Setup Host Gagal", summary, accent="#DC2626", theme=self._theme)
+
+        self.refresh_printers()
 
 
 class LocalSendPage(QWidget):
