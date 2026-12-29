@@ -1096,36 +1096,180 @@ def _clean_stuck_spooler_jobs(emit, pct: int = 76) -> list:
 
 
 def _restart_spooler_once(emit) -> str:
-    """Menjalankan 1 kali Restart-Service Spooler -Force di akhir proses setup dan memverifikasi RUNNING."""
+    """Menjalankan 1 kali Restart-Service Spooler -Force dengan Auto-Recovery Tahap 1 (Stop-Process spoolsv)."""
     t0 = time.perf_counter()
     emit(86, "Menyegarkan Print Spooler (Restart-Service Spooler -Force)...", "Menjalankan Restart-Service Spooler -Force (1x)...")
+
+    need_stage1_recovery = False
+    stage1_reason = ""
     try:
         res = _run_cmd(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Restart-Service -Name Spooler -Force -ErrorAction Stop"],
-            timeout=25,
+            timeout=18,
         )
         if res.returncode != 0:
-            err = (res.stderr or res.stdout).strip()[:120]
-            emit(90, "Mencoba ulang restart Print Spooler...", f"Restart-Service mengembalikan peringatan ({err}); mencoba jalur sc.exe...")
-            _restart_spooler(emit)
-            return _get_spooler_state()
+            err = (res.stderr or res.stdout).strip()[:120] or f"kode {res.returncode}"
+            need_stage1_recovery = True
+            stage1_reason = f"Restart-Service gagal ({err})"
+    except subprocess.TimeoutExpired:
+        need_stage1_recovery = True
+        stage1_reason = "Restart-Service melewati batas waktu 18 dtk"
     except Exception as e:
-        emit(90, "Mencoba ulang restart Print Spooler...", f"Peringatan Restart-Service ({type(e).__name__}); mencoba jalur sc.exe...")
-        _restart_spooler(emit)
-        return _get_spooler_state()
+        need_stage1_recovery = True
+        stage1_reason = f"Restart-Service error ({type(e).__name__})"
 
     state = _get_spooler_state()
-    deadline = time.perf_counter() + 10.0
+    if not need_stage1_recovery and state != "RUNNING":
+        deadline = time.perf_counter() + 5.0
+        while state != "RUNNING" and time.perf_counter() < deadline:
+            time.sleep(0.5)
+            state = _get_spooler_state()
+        if state != "RUNNING":
+            need_stage1_recovery = True
+            stage1_reason = f"status layanan masih {state}"
+
+    if need_stage1_recovery:
+        emit(
+            90,
+            "Print Spooler macet; menjalankan pemulihan otomatis...",
+            f"Auto-Recovery Tahap 1: Print Spooler belum aktif ({stage1_reason}). "
+            "Menghentikan paksa proses spoolsv lalu menyalakan ulang layanan Spooler...",
+        )
+        try:
+            _run_cmd(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Stop-Process -Name spoolsv -Force -ErrorAction SilentlyContinue"],
+                timeout=10,
+            )
+        except Exception as e:
+            emit(91, "Menunggu proses spoolsv berhenti...", f"Peringatan Stop-Process spoolsv: {type(e).__name__}")
+
+        time.sleep(2.0)
+
+        emit(93, "Menyalakan ulang layanan Print Spooler...", "Menjalankan Start-Service -Name Spooler...")
+        try:
+            _run_cmd(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Start-Service -Name Spooler -ErrorAction Stop"],
+                timeout=18,
+            )
+        except subprocess.TimeoutExpired:
+            emit(94, "Memeriksa status akhir Print Spooler...", "Peringatan: Start-Service Spooler melewati batas waktu 18 dtk.")
+        except Exception as e:
+            emit(94, "Memeriksa status akhir Print Spooler...", f"Peringatan Start-Service Spooler: {type(e).__name__}")
+
+        state = _get_spooler_state()
+        deadline = time.perf_counter() + 10.0
+        while state != "RUNNING" and time.perf_counter() < deadline:
+            time.sleep(0.5)
+            state = _get_spooler_state()
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    if state == "RUNNING":
+        if need_stage1_recovery:
+            emit(96, "Print Spooler pulih dan aktif kembali.", f"Auto-Recovery Tahap 1 berhasil: Print Spooler aktif kembali ({elapsed} dtk).")
+        else:
+            emit(96, "Print Spooler aktif kembali.", f"Print Spooler berhasil di-restart dan aktif ({elapsed} dtk).")
+    else:
+        emit(
+            96,
+            f"Print Spooler masih tertahan ({state}).",
+            f"Auto-Recovery Tahap 1 selesai, namun status Print Spooler masih {state} setelah {elapsed} dtk.",
+        )
+    return state
+
+
+def force_reset_spooler_queue(emit=None) -> dict:
+    """Auto-Recovery Tahap 2 (hanya dipanggil setelah konfirmasi user):
+
+    Menghentikan paksa spoolsv, membersihkan file antrian macet di %SystemRoot%\\System32\\spool\\PRINTERS\\*
+    (tanpa menghapus driver maupun pengaturan share), lalu menyalakan ulang Spooler dan memverifikasi RUNNING.
+    """
+    logs = []
+    t0 = time.perf_counter()
+
+    def report(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if emit:
+            try:
+                emit(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Reset antrian Print Spooler hanya berjalan di Windows."
+        report(0, msg, msg)
+        return {"ok": False, "spooler_state": "UNKNOWN", "logs": logs, "summary": msg}
+
+    if not is_admin():
+        msg = "Butuh akses Administrator untuk mereset paksa antrian Print Spooler."
+        report(0, msg, msg)
+        return {"ok": False, "spooler_state": "UNKNOWN", "logs": logs, "summary": msg}
+
+    report(15, "Menghentikan paksa layanan Print Spooler (spoolsv)...", "Auto-Recovery Tahap 2: menghentikan paksa proses spoolsv...")
+    try:
+        _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Stop-Process -Name spoolsv -Force -ErrorAction SilentlyContinue"],
+            timeout=10,
+        )
+    except Exception as e:
+        report(25, "Menunggu spoolsv berhenti...", f"Peringatan Stop-Process spoolsv: {type(e).__name__}")
+
+    time.sleep(2.0)
+
+    report(45, "Membersihkan file sisa antrian macet di spool\\PRINTERS...", "Membersihkan file sisa antrian cetak macet (driver & pengaturan share tetap aman)...")
+    ps_clean = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$dir = Join-Path $env:SystemRoot 'System32\\spool\\PRINTERS'; "
+        "if (-not (Test-Path $dir)) { Write-Output 'CLEANED|0'; exit 0 }; "
+        "$before = @(Get-ChildItem -Path $dir -Force -ErrorAction SilentlyContinue).Count; "
+        "Remove-Item -Path (Join-Path $dir '*') -Force -Recurse -ErrorAction SilentlyContinue; "
+        "$after = @(Get-ChildItem -Path $dir -Force -ErrorAction SilentlyContinue).Count; "
+        "$removed = [Math]::Max(0, $before - $after); "
+        "Write-Output ('CLEANED|' + $removed + '|' + $after)"
+    )
+    try:
+        rc = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_clean], timeout=15)
+        cleaned_note = "Pembersihan folder spool\\PRINTERS selesai."
+        for ln in (rc.stdout or "").splitlines():
+            parts = ln.strip().split("|")
+            if len(parts) >= 2 and parts[0] == "CLEANED":
+                rem = parts[1]
+                left = parts[2] if len(parts) >= 3 else "0"
+                cleaned_note = f"File sisa antrian macet di spool\\PRINTERS dibersihkan ({rem} berkas dihapus, sisa {left})."
+                break
+        report(65, "Antrian macet dibersihkan.", cleaned_note)
+    except Exception as e:
+        report(65, "Pembersihan file antrian dilewati.", f"Peringatan pembersihan spool\\PRINTERS: {type(e).__name__}")
+
+    report(78, "Menyalakan ulang layanan Print Spooler...", "Menjalankan Start-Service -Name Spooler...")
+    try:
+        _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Start-Service -Name Spooler -ErrorAction Stop"],
+            timeout=18,
+        )
+    except subprocess.TimeoutExpired:
+        report(85, "Memeriksa status Print Spooler...", "Peringatan: Start-Service Spooler melewati batas waktu 18 dtk.")
+    except Exception as e:
+        report(85, "Memeriksa status Print Spooler...", f"Peringatan Start-Service Spooler: {type(e).__name__}")
+
+    state = _get_spooler_state()
+    deadline = time.perf_counter() + 12.0
     while state != "RUNNING" and time.perf_counter() < deadline:
         time.sleep(0.5)
         state = _get_spooler_state()
 
     elapsed = round(time.perf_counter() - t0, 2)
     if state == "RUNNING":
-        emit(96, "Print Spooler aktif kembali.", f"Print Spooler berhasil di-restart dan aktif ({elapsed} dtk).")
-    else:
-        emit(96, f"Status Print Spooler: {state}.", f"Peringatan: status Print Spooler masih {state} setelah {elapsed} dtk.")
-    return state
+        summary = f"Print Spooler berhasil dipulihkan dan aktif kembali ({elapsed} dtk). Seluruh pengaturan KLS siap digunakan."
+        report(100, summary, summary)
+        return {"ok": True, "spooler_state": state, "logs": logs, "summary": summary}
+
+    summary = (
+        f"Pengaturan utama KLS sudah tersimpan, namun Print Spooler masih berstatus {state} ({elapsed} dtk). "
+        "Silakan Restart PC Anda satu kali agar layanan cetak dan seluruh pengaturan langsung aktif."
+    )
+    report(100, summary, summary)
+    return {"ok": False, "spooler_state": state, "logs": logs, "summary": summary}
 
 
 def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
@@ -1287,12 +1431,20 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
 
     if final_state != "RUNNING":
         summary = (
-            f"Setup {mode_label} selesai sebagian ({total_elapsed} dtk), namun layanan Print Spooler "
-            f"berstatus {final_state}. Coba jalankan layanan 'Print Spooler' di services.msc atau restart PC."
+            f"Pengaturan utama ({mode_label}) sudah berhasil disimpan ({total_elapsed} dtk), "
+            f"namun layanan Print Spooler Windows masih macet ({final_state})."
         )
         warnings.append(summary)
         report(100, summary, summary)
-        return {"ok": False, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": summary}
+        return {
+            "ok": False,
+            "mode": mode_clean,
+            "spooler_stuck": True,
+            "spooler_state": final_state,
+            "warnings": warnings,
+            "logs": logs,
+            "summary": summary,
+        }
 
     if warnings:
         summary = (
@@ -1302,7 +1454,15 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
     else:
         summary = f"Setup {mode_label} selesai tanpa kendala ({total_elapsed} dtk)."
     report(100, summary, summary)
-    return {"ok": True, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": summary}
+    return {
+        "ok": True,
+        "mode": mode_clean,
+        "spooler_stuck": False,
+        "spooler_state": final_state,
+        "warnings": warnings,
+        "logs": logs,
+        "summary": summary,
+    }
 
 
 def setup_host_printer_environment(progress_cb=None) -> dict:

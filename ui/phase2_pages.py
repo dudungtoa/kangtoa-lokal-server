@@ -27,6 +27,7 @@ from core.printer_manager import (
     disconnect_shared_printer,
     enable_host_sharing,
     enable_keep_printed_jobs,
+    force_reset_spooler_queue,
     get_local_ip,
     get_print_jobs,
     is_admin,
@@ -203,6 +204,17 @@ class HostSetupWorker(QThread):
     def run(self):
         res = setup_printer_environment(
             mode=self.mode,
+            emit=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        )
+        self.done.emit(res)
+
+
+class SpoolerRecoveryWorker(QThread):
+    progress = Signal(int, str, str)
+    done = Signal(dict)
+
+    def run(self):
+        res = force_reset_spooler_queue(
             emit=lambda pct, stage, line: self.progress.emit(pct, stage, line),
         )
         self.done.emit(res)
@@ -402,6 +414,7 @@ class PrinterPage(QWidget):
         self._share_worker = None
         self._disable_worker = None
         self._host_setup_worker = None
+        self._spooler_recovery_worker = None
         self._connect_worker = None
         self._queue_worker = None
         self._job_worker = None
@@ -677,6 +690,7 @@ class PrinterPage(QWidget):
             self._share_worker,
             self._disable_worker,
             self._host_setup_worker,
+            self._spooler_recovery_worker,
             self._unshare_batch_worker,
             self._connect_worker,
             self._disconnect_worker,
@@ -1808,11 +1822,110 @@ class PrinterPage(QWidget):
                 accent="#F59E0B" if warnings else "#16A34A",
                 theme=self._theme,
             )
-        else:
-            self._progress_state = "error"
-            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
+            self.refresh_printers()
+            return
+
+        if result.get("spooler_stuck"):
+            spooler_state = str(result.get("spooler_state") or "PENDING")
+            self._progress_state = "running"
+            self.progress_bar.setValue(96)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, "#F59E0B"))
             self.action_status.setText(summary)
-            show_toast("Setup Printer Gagal", summary, accent="#DC2626", theme=self._theme)
+
+            rec_box = QMessageBox(self)
+            rec_box.setIcon(QMessageBox.Warning)
+            rec_box.setWindowTitle("Layanan Cetak Windows Sedang Macet")
+            rec_box.setText(
+                "Pengaturan utama (Jaringan Private, Firewall, dan Registry) sudah berhasil disimpan.\n\n"
+                f"Namun layanan Print Spooler Windows masih macet (status: {spooler_state}), "
+                "biasanya karena ada berkas antrian cetak lama yang tersangkut.\n\n"
+                "Klik 'Perbaiki Otomatis' untuk membersihkan berkas antrian yang macet dan menyalakan "
+                "ulang Print Spooler (tidak menghapus driver maupun pengaturan printer Anda)."
+            )
+            rec_box.setStyleSheet(get_theme_qss(self._theme))
+            btn_fix = rec_box.addButton("Perbaiki Otomatis", QMessageBox.AcceptRole)
+            btn_later = rec_box.addButton("Restart Nanti", QMessageBox.RejectRole)
+            btn_fix.setCursor(Qt.PointingHandCursor)
+            btn_later.setCursor(Qt.PointingHandCursor)
+            rec_box.setDefaultButton(btn_fix)
+            rec_box.exec()
+
+            if rec_box.clickedButton() == btn_fix:
+                self._start_spooler_recovery()
+                return
+
+            later_msg = (
+                "Pengaturan utama sudah tersimpan. Silakan Restart PC satu kali kapan saja "
+                "agar Print Spooler kembali normal dan pengaturan langsung aktif."
+            )
+            self.action_status.setText(later_msg)
+            self.log_emitted.emit(later_msg)
+            show_toast("Perlu Restart PC", later_msg, accent="#F59E0B", theme=self._theme)
+            self.refresh_printers()
+            return
+
+        self._progress_state = "error"
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
+        self.action_status.setText(summary)
+        show_toast("Setup Printer Gagal", summary, accent="#DC2626", theme=self._theme)
+        self.refresh_printers()
+
+    def _start_spooler_recovery(self):
+        if self._busy:
+            return
+        self._busy = True
+        self._busy_target = ("spooler_recovery", "all")
+        self._progress_state = "running"
+        self.scan_btn.setEnabled(False)
+        self.host_setup_btn.setEnabled(False)
+        self.setup_mode_combo.setEnabled(False)
+        self.host_setup_btn.setText("Memulihkan...")
+        self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
+        self.progress_bar.setValue(10)
+        self.progress_bar.show()
+        self._render_host_cards()
+        self._render_client_cards()
+        self.action_status.setText("[10%] Menjalankan pemulihan otomatis Print Spooler...")
+        self.log_emitted.emit("Memulai pemulihan otomatis Print Spooler Tahap 2 atas konfirmasi pengguna...")
+
+        self._spooler_recovery_worker = SpoolerRecoveryWorker()
+        self._spooler_recovery_worker.progress.connect(self._on_worker_progress)
+        self._spooler_recovery_worker.done.connect(self._on_spooler_recovery_done)
+        self._spooler_recovery_worker.start()
+
+    def _on_spooler_recovery_done(self, result: dict):
+        self._busy = False
+        self._busy_target = None
+        self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
+        self.host_setup_btn.setEnabled(True)
+        self.setup_mode_combo.setEnabled(True)
+        self.scan_btn.setEnabled(True)
+
+        summary = result.get("summary") or (result.get("logs") or ["Pemulihan Print Spooler selesai."])[-1]
+        if result.get("ok"):
+            self._progress_state = "ok"
+            self.progress_bar.setValue(100)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
+            self.action_status.setText(f"[100%] {summary}")
+            show_toast("Print Spooler Pulih", summary, accent="#16A34A", theme=self._theme)
+        else:
+            self._progress_state = "running"
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, "#F59E0B"))
+            self.action_status.setText(summary)
+            info_box = QMessageBox(self)
+            info_box.setIcon(QMessageBox.Information)
+            info_box.setWindowTitle("Silakan Restart PC Satu Kali")
+            info_box.setText(
+                "Seluruh pengaturan utama KLS (Jaringan Private, Firewall, dan Registry) sudah berhasil disimpan.\n\n"
+                "Layanan Print Spooler Windows masih belum merespons setelah pemulihan otomatis. "
+                "Silakan Restart PC Anda satu kali — setelah komputer menyala kembali, "
+                "seluruh pengaturan printer KLS akan langsung aktif secara otomatis."
+            )
+            info_box.setStyleSheet(get_theme_qss(self._theme))
+            btn_ok = info_box.addButton("Mengerti", QMessageBox.AcceptRole)
+            btn_ok.setCursor(Qt.PointingHandCursor)
+            info_box.exec()
+            show_toast("Silakan Restart PC", summary, accent="#F59E0B", theme=self._theme)
 
         self.refresh_printers()
 
