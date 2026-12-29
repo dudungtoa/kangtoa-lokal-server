@@ -476,6 +476,9 @@ class PrinterPage(QWidget):
         self.guide_client_btn.setObjectName("IconBtn")
         self.guide_client_btn.setMinimumHeight(28)
         self.guide_client_btn.setCursor(Qt.PointingHandCursor)
+        self.guide_client_btn.setToolTip(
+            "Panduan cetak Client (termasuk solusi jika Windows meminta User name & Password / Guest)"
+        )
         self.guide_client_btn.clicked.connect(
             lambda: HelpDialog("printer_client", self._theme, self, lang=self._lang).exec()
         )
@@ -1498,6 +1501,10 @@ class PrinterPage(QWidget):
                     btn = QPushButton("Menyambung..." if is_current else tr("printer_connect", self._lang))
                     btn.setObjectName("PrimaryBtn")
                     btn.setEnabled(not self._busy)
+                    btn.setToolTip(
+                        "Jika Windows meminta User name & Password, isi nama akun PC Host atau 'Guest', "
+                        "centang 'Remember my password', lalu klik OK."
+                    )
                     btn.clicked.connect(
                         lambda _=False, ip=host["ip"], sn=p["share_name"]: self._connect_host(ip, sn)
                     )

@@ -512,6 +512,10 @@ def enable_host_sharing(printer_name: str, share_name: str = "", progress_cb=Non
     else:
         emit(55, "Registry sudah sesuai.", f"Registry sudah sesuai ({reg_ok}/{len(reg_commands)} kunci, dilewati, {reg_elapsed} dtk).")
 
+    pps_changed, _pps_warn = _disable_password_protected_sharing_if_private(emit, pct=58)
+    if pps_changed:
+        reg_changed = True
+
     emit(62, "Memeriksa izin Firewall Windows...")
     t_fw = time.perf_counter()
     try:
@@ -865,6 +869,110 @@ def _clear_physical_printers_offline_flag(physical_printers: list, emit) -> list
     return warnings
 
 
+def _disable_password_protected_sharing_if_private(emit, pct: int = 58) -> tuple:
+    """Menonaktifkan Password Protected Sharing Windows secara aman HANYA jika jaringan berprofil Private.
+
+    Tidak pernah menghentikan proses Share/Setup jika salah satu perintah gagal.
+    Mengembalikan (changed: bool, warnings: list[str]).
+    """
+    warnings = []
+    changed = False
+    emit(pct, "Memeriksa profil jaringan Private untuk Password Protected Sharing...")
+
+    # 1. Pastikan hanya berjalan saat profil jaringan aktif berstatus Private
+    is_private = False
+    detected_cats = ""
+    try:
+        ps_chk = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$cats = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.NetworkCategory }); "
+            "if ($cats -contains 'Private') { Write-Output 'PRIVATE_OK' } "
+            "else { Write-Output ('NON_PRIVATE|' + ($cats -join ',')) }"
+        )
+        res = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_chk], timeout=10)
+        for ln in (res.stdout or "").splitlines():
+            s = ln.strip()
+            if s == "PRIVATE_OK":
+                is_private = True
+                break
+            if s.startswith("NON_PRIVATE|"):
+                detected_cats = s.split("|", 1)[1].strip()
+    except Exception as e:
+        msg = f"Peringatan cek profil jaringan untuk Password Protected Sharing: {type(e).__name__}"
+        warnings.append(msg)
+        emit(pct, "Peringatan cek profil jaringan.", msg)
+        return False, warnings
+
+    if not is_private:
+        cat_txt = detected_cats or "tidak diketahui"
+        msg = (
+            f"Penonaktifan Password Protected Sharing dilewati demi keamanan karena jaringan "
+            f"belum berprofil Private (profil terdeteksi: {cat_txt})."
+        )
+        emit(pct, "Password Protected Sharing dilewati (non-Private).", msg)
+        return False, warnings
+
+    # 2. Terapkan kunci Registry bebas-password & Guest SMB (Windows 11 24H2) — non-fatal per kunci
+    t0 = time.perf_counter()
+    pps_keys = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "EnableInsecureGuestLogons", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "RestrictNullSessAccess", 0),
+    ]
+    ok_count = 0
+    for key_path, value_name, expected_val in pps_keys:
+        try:
+            if _reg_dword_equals(key_path, value_name, expected_val):
+                ok_count += 1
+                continue
+            r = _run_cmd(
+                ["reg", "add", key_path, "/v", value_name, "/t", "REG_DWORD", "/d", str(expected_val), "/f"],
+                timeout=10,
+            )
+            if r.returncode == 0:
+                ok_count += 1
+                changed = True
+            else:
+                err_txt = (r.stderr or r.stdout).strip()[:120]
+                warnings.append(f"Password Protected Sharing ({value_name}) gagal diatur: {err_txt}")
+        except Exception as e:
+            warnings.append(f"Password Protected Sharing ({value_name}) error: {type(e).__name__}")
+
+    # 3. Aktifkan akun Guest lokal (diperlukan agar Windows tidak memaksa dialog kredensial di LAN Private)
+    guest_note = ""
+    try:
+        ps_guest = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$g = Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue; "
+            "if ($null -eq $g) { Write-Output 'GUEST_NA' } "
+            "elseif (-not $g.Enabled) { Enable-LocalUser -Name 'Guest' -ErrorAction Stop; Write-Output 'GUEST_ENABLED' } "
+            "else { Write-Output 'GUEST_ON' }"
+        )
+        rg = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_guest], timeout=10)
+        out_g = (rg.stdout or "").strip()
+        if "GUEST_ENABLED" in out_g:
+            changed = True
+            guest_note = ", akun Guest diaktifkan"
+        elif "GUEST_ON" in out_g:
+            guest_note = ", akun Guest sudah aktif"
+    except Exception as e:
+        warnings.append(f"Aktivasi akun Guest dilewati: {type(e).__name__}")
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    emit(
+        pct,
+        "Password Protected Sharing dinonaktifkan (jaringan Private).",
+        f"Password Protected Sharing & akses Guest SMB dikonfigurasi pada jaringan Private "
+        f"({ok_count}/{len(pps_keys)} kunci sesuai{guest_note}, {elapsed} dtk).",
+    )
+    if warnings:
+        emit(pct, "Catatan Password Protected Sharing.", f"Peringatan non-fatal: {'; '.join(warnings)}")
+    return changed, warnings
+
+
 def setup_host_printer_environment(progress_cb=None) -> dict:
     """Setup lingkungan Host Printer Windows dalam 1 klik tanpa men-share printer baru secara otomatis.
 
@@ -954,6 +1062,10 @@ def setup_host_printer_environment(progress_cb=None) -> dict:
             f"Registry sudah sesuai ({reg_ok}/{len(reg_commands)} kunci).",
             f"Seluruh Registry ({reg_ok}/{len(reg_commands)} kunci, termasuk RpcProtocols=7) sudah sesuai ({reg_elapsed} dtk).",
         )
+
+    # 3b. Nonaktifkan Password Protected Sharing secara aman (khusus jaringan Private)
+    _pps_changed, pps_warnings = _disable_password_protected_sharing_if_private(emit, pct=62)
+    warnings.extend(pps_warnings)
 
     # 4. Hapus status WorkOffline khusus printer fisik lokal
     physical_printers = detect_physical_printers()
