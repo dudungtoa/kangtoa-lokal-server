@@ -440,20 +440,47 @@ class WhatsNewDialog(QDialog):
         super().__init__(parent)
         self._lang = "en" if str(lang).lower().startswith("en") else "id"
         self._drag_offset = None
+        self._has_backdrop = parent is not None and parent.isVisible()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(380)
         self.setStyleSheet(get_theme_qss(theme))
 
+        is_light = theme == "light"
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
+        backdrop = QFrame()
+        backdrop.setObjectName("WhatsNewBackdrop")
+        if self._has_backdrop:
+            backdrop_bg = "rgba(15, 23, 42, 0.50)" if is_light else "rgba(2, 6, 23, 0.72)"
+            backdrop.setStyleSheet(
+                f"QFrame#WhatsNewBackdrop {{ background-color: {backdrop_bg}; border-radius: 18px; }}"
+            )
+            self.setGeometry(parent.geometry())
+        else:
+            backdrop.setStyleSheet("QFrame#WhatsNewBackdrop { background: transparent; }")
+            self.setFixedWidth(410)
+            self.setMaximumHeight(500)
+
+        b_lay = QVBoxLayout(backdrop)
+        b_lay.setContentsMargins(18, 18, 18, 18) if self._has_backdrop else b_lay.setContentsMargins(0, 0, 0, 0)
+        b_lay.setAlignment(Qt.AlignCenter)
+
         box = QFrame()
-        box.setObjectName("MainContainer")
+        box.setObjectName("WhatsNewModalCard")
+        box.setFixedWidth(410)
+        box.setMaximumHeight(500)
+        modal_bg = "#FFFFFF" if is_light else "#0E1621"
+        modal_bd = "#CBD5E1" if is_light else "#2AABEE"
+        box.setStyleSheet(
+            f"QFrame#WhatsNewModalCard {{ background-color: {modal_bg}; "
+            f"border: 1.5px solid {modal_bd}; border-radius: 16px; }}"
+        )
         layout = QVBoxLayout(box)
-        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(10)
 
+        # 1. PINNED HEADER
         hdr = QHBoxLayout()
         ver = (version_info or {}).get("version", "0.2.1-beta")
         title_txt = f"What's New in v{ver}" if self._lang == "en" else f"Apa yang Baru di v{ver}"
@@ -462,6 +489,7 @@ class WhatsNewDialog(QDialog):
         close_btn = QPushButton("✕")
         close_btn.setObjectName("IconBtn")
         close_btn.setFixedSize(26, 26)
+        close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
         hdr.addWidget(title, 1)
         hdr.addWidget(close_btn)
@@ -476,30 +504,62 @@ class WhatsNewDialog(QDialog):
         sub.setWordWrap(True)
         layout.addWidget(sub)
 
-        notes = (version_info or {}).get("changelog") or (
+        # 2. SCROLLABLE MARKDOWN BODY
+        raw_notes = (version_info or {}).get("changelog") or (
             "Bug fixes and performance improvements."
             if self._lang == "en"
             else "Perbaikan bug dan peningkatan performa sistem."
         )
-        body_card = QFrame()
-        body_card.setObjectName("Card")
-        b_lay = QVBoxLayout(body_card)
-        b_lay.setContentsMargins(12, 10, 12, 10)
-        body_lbl = QLabel(notes)
-        body_lbl.setObjectName("BodyText")
-        body_lbl.setWordWrap(True)
-        b_lay.addWidget(body_lbl)
-        layout.addWidget(body_card)
+        md_lines = []
+        for ln in str(raw_notes).strip().splitlines():
+            s = ln.lstrip()
+            md_lines.append(("- " + s[2:]) if s.startswith("• ") else ln)
+        md_notes = "\n".join(md_lines)
 
+        notes_view = QTextBrowser()
+        notes_view.setOpenExternalLinks(True)
+        notes_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        notes_view.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        notes_view.setMinimumHeight(130)
+        notes_view.setMaximumHeight(280)
+
+        body_bg = "#F8FAFC" if is_light else "#090E15"
+        body_fg = "#1E293B" if is_light else "#E2E8F0"
+        h_color = "#0284C7" if is_light else "#38BDF8"
+        body_bd = "#CBD5E1" if is_light else "#1E2C3A"
+        code_bg = "#E2E8F0" if is_light else "#17212B"
+        notes_view.setStyleSheet(
+            f"QTextBrowser {{ background-color: {body_bg}; color: {body_fg}; "
+            f"border: 1px solid {body_bd}; border-radius: 10px; padding: 10px; "
+            f"font-family: 'Segoe UI', 'Inter', sans-serif; font-size: 12px; }}"
+        )
+        notes_view.document().setDefaultStyleSheet(
+            f"body {{ color: {body_fg}; font-family: 'Segoe UI', sans-serif; font-size: 12px; line-height: 1.45; }}"
+            f"h1 {{ font-size: 15px; color: {h_color}; margin-top: 4px; margin-bottom: 6px; }}"
+            f"h2 {{ font-size: 13.5px; color: {h_color}; margin-top: 8px; margin-bottom: 4px; }}"
+            f"h3 {{ font-size: 12.5px; color: {h_color}; margin-top: 6px; margin-bottom: 3px; }}"
+            f"p {{ margin-top: 3px; margin-bottom: 6px; }}"
+            f"ul, ol {{ margin-left: 16px; margin-top: 2px; margin-bottom: 6px; }}"
+            f"li {{ margin-bottom: 4px; }}"
+            f"a {{ color: {h_color}; text-decoration: none; }}"
+            f"code {{ background-color: {code_bg}; font-family: Consolas, monospace; font-size: 11px; padding: 1px 4px; }}"
+        )
+        notes_view.setMarkdown(md_notes)
+        layout.addWidget(notes_view, 1)
+
+        # 3. PINNED FOOTER
         ok_btn = QPushButton("Got it" if self._lang == "en" else "Mengerti")
         ok_btn.setObjectName("PrimaryBtn")
+        ok_btn.setMinimumHeight(30)
+        ok_btn.setCursor(Qt.PointingHandCursor)
         ok_btn.clicked.connect(self.accept)
         layout.addWidget(ok_btn)
 
-        root.addWidget(box)
+        b_lay.addWidget(box)
+        root.addWidget(backdrop)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if not self._has_backdrop and event.button() == Qt.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event):
