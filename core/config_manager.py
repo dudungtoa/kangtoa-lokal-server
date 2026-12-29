@@ -19,6 +19,10 @@ DEFAULT_CONFIG = {
     "auto_unshare_on_exit": True,
     "last_shared_printers": [],
     "printer_setup_mode": "auto",
+    "last_setup_mode": "",
+    "last_setup_status": "",
+    "last_setup_time": "",
+    "last_setup_boot_id": "",
     "speedtest_history": [],
 }
 

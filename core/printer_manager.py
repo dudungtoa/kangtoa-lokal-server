@@ -119,6 +119,47 @@ def _get_spooler_state() -> str:
         return "UNKNOWN"
 
 
+def get_spooler_status() -> str:
+    """Mengecek status layanan Print Spooler (RUNNING, START_PENDING, STOP_PENDING, dll.) tanpa me-restart."""
+    if not is_windows():
+        return "UNKNOWN"
+    return _get_spooler_state()
+
+
+def get_windows_boot_id() -> str:
+    """Membaca timestamp boot terakhir Windows (ISO-8601) secara ringan & non-fatal."""
+    if not is_windows():
+        return ""
+    try:
+        ps_cmd = "(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToString('o')"
+        res = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd], timeout=8)
+        if res.returncode == 0 and res.stdout:
+            return res.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def reconcile_setup_status(
+    last_status: str,
+    last_boot_id: str,
+    current_boot_id: str,
+    spooler_status: str,
+) -> tuple:
+    """Rekonsiliasi status setup setelah boot Windows.
+
+    Jika sebelumnya 'pending_restart', boot_id sekarang berbeda (PC sudah di-restart),
+    dan Spooler berstatus RUNNING, otomatis naikkan menjadi ('active', True).
+    """
+    st = str(last_status or "").strip().lower()
+    prev_boot = str(last_boot_id or "").strip()
+    cur_boot = str(current_boot_id or "").strip()
+    sp = str(spooler_status or "").strip().upper()
+    if st == "pending_restart" and prev_boot and cur_boot and cur_boot != prev_boot and sp == "RUNNING":
+        return "active", True
+    return st, False
+
+
 def _restart_spooler(emit) -> None:
     t0 = time.perf_counter()
     emit(82, "Menghentikan layanan Print Spooler...", "Menghentikan Print Spooler...")
@@ -722,19 +763,26 @@ def _enable_host_firewall_locale_safe(emit) -> list:
     emit(28, "Mengaktifkan Firewall File & Printer Sharing...")
     t0 = time.perf_counter()
     group_ok = False
+    group_already_ok = False
     try:
         ps_fw = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "try { Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28502' -ErrorAction Stop; Write-Output 'GROUP_OK' } "
-            "catch { Write-Output ('GROUP_ERR|' + $_.Exception.Message) }"
+            "try { "
+            "$rules = @(Get-NetFirewallRule -Group '@FirewallAPI.dll,-28502' -ErrorAction Stop); "
+            "$need = @($rules | Where-Object { [string]$_.Enabled -ne 'True' }); "
+            "if ($need.Count -eq 0 -and $rules.Count -gt 0) { Write-Output 'GROUP_ALREADY_OK' } "
+            "else { Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28502' -ErrorAction Stop; Write-Output 'GROUP_OK' } "
+            "} catch { Write-Output ('GROUP_ERR|' + $_.Exception.Message) }"
         )
         res = _run_cmd(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_fw],
             timeout=20,
         )
         for line in (res.stdout or "").splitlines():
-            if line.strip() == "GROUP_OK":
+            s = line.strip()
+            if s in ("GROUP_OK", "GROUP_ALREADY_OK"):
                 group_ok = True
+                group_already_ok = (s == "GROUP_ALREADY_OK")
                 break
     except subprocess.TimeoutExpired:
         warnings.append("Aktivasi grup Firewall locale-safe melewati batas waktu.")
@@ -742,7 +790,10 @@ def _enable_host_firewall_locale_safe(emit) -> list:
         warnings.append(f"Error aktivasi grup Firewall: {type(e).__name__}")
 
     if group_ok:
-        emit(35, "Firewall File & Printer Sharing aktif.", "Grup Firewall File & Printer Sharing (@FirewallAPI.dll,-28502) berhasil diaktifkan.")
+        if group_already_ok:
+            emit(35, "Firewall File & Printer Sharing sudah aktif.", "Grup Firewall File & Printer Sharing (@FirewallAPI.dll,-28502) sudah aktif (dilewati).")
+        else:
+            emit(35, "Firewall File & Printer Sharing aktif.", "Grup Firewall File & Printer Sharing (@FirewallAPI.dll,-28502) berhasil diaktifkan.")
     else:
         try:
             fw_group, _ = _run_timed([
@@ -1259,17 +1310,32 @@ def force_reset_spooler_queue(emit=None) -> dict:
         state = _get_spooler_state()
 
     elapsed = round(time.perf_counter() - t0, 2)
+    boot_id = get_windows_boot_id()
     if state == "RUNNING":
         summary = f"Print Spooler berhasil dipulihkan dan aktif kembali ({elapsed} dtk). Seluruh pengaturan KLS siap digunakan."
         report(100, summary, summary)
-        return {"ok": True, "spooler_state": state, "logs": logs, "summary": summary}
+        return {
+            "ok": True,
+            "spooler_state": state,
+            "setup_status": "active",
+            "boot_id": boot_id,
+            "logs": logs,
+            "summary": summary,
+        }
 
     summary = (
         f"Pengaturan utama KLS sudah tersimpan, namun Print Spooler masih berstatus {state} ({elapsed} dtk). "
         "Silakan Restart PC Anda satu kali agar layanan cetak dan seluruh pengaturan langsung aktif."
     )
     report(100, summary, summary)
-    return {"ok": False, "spooler_state": state, "logs": logs, "summary": summary}
+    return {
+        "ok": False,
+        "spooler_state": state,
+        "setup_status": "pending_restart",
+        "boot_id": boot_id,
+        "logs": logs,
+        "summary": summary,
+    }
 
 
 def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
@@ -1324,7 +1390,12 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
     )
 
     # 1. Profil jaringan Public -> Private (berlaku untuk semua mode)
+    any_changed = False
+    log_idx_before_net = len(logs)
     warnings.extend(_set_public_networks_private(report))
+    if any("Profil jaringan diubah ke Private" in ln for ln in logs[log_idx_before_net:]):
+        any_changed = True
+
     is_private, detected_cats, priv_warn = _is_private_network_active()
     if priv_warn:
         warnings.append(priv_warn)
@@ -1337,7 +1408,10 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
 
     # 2. Langkah khusus Mode Host (host & hybrid)
     if mode_clean in ("host", "hybrid"):
+        log_idx_before_fw = len(logs)
         warnings.extend(_enable_host_firewall_locale_safe(report))
+        if any(("berhasil diaktifkan" in ln or "ditambahkan" in ln or "dibuka" in ln) for ln in logs[log_idx_before_fw:]):
+            any_changed = True
 
         if is_private:
             report(46, "Menerapkan Registry Host (anti-0x0000011b & bebas-password)...")
@@ -1350,7 +1424,9 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
                 (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
                 (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "RestrictNullSessAccess", 0),
             ]
-            _, host_reg_warn = _apply_registry_batch(host_reg_commands, "Host", 54, report)
+            host_reg_changed, host_reg_warn = _apply_registry_batch(host_reg_commands, "Host", 54, report)
+            if host_reg_changed:
+                any_changed = True
             warnings.extend(host_reg_warn)
 
             # Aktifkan akun lokal Guest bila nonaktif (hanya jaringan Private, non-fatal)
@@ -1365,6 +1441,7 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
                 rg = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_guest], timeout=10)
                 out_g = (rg.stdout or "").strip()
                 if "GUEST_ENABLED" in out_g:
+                    any_changed = True
                     report(58, "Akun lokal Guest diaktifkan.", "Akun lokal Guest diaktifkan pada jaringan Private (tanpa Password Protected Sharing).")
                 elif "GUEST_ON" in out_g:
                     report(58, "Akun lokal Guest sudah aktif.", "Akun lokal Guest sudah aktif di jaringan Private.")
@@ -1375,7 +1452,10 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
 
         # Reset WorkOffline khusus printer fisik lokal + pastikan KeepPrintedJobs pada printer yg sudah Shared
         physical_printers = detect_physical_printers()
+        log_idx_before_off = len(logs)
         warnings.extend(_clear_physical_printers_offline_flag(physical_printers, report))
+        if any("Flag WorkOffline dinonaktifkan" in ln for ln in logs[log_idx_before_off:]):
+            any_changed = True
 
         shared_printers = [p for p in physical_printers if p.get("shared")]
         need_keep = [p["name"] for p in shared_printers if not p.get("keep_printed")]
@@ -1385,6 +1465,7 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
             ok_names = kp_res.get("ok") or []
             fail_items = kp_res.get("failed") or []
             if ok_names:
+                any_changed = True
                 report(
                     75,
                     "KeepPrintedJobs aktif pada printer shared.",
@@ -1419,17 +1500,35 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
                 (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "EnableInsecureGuestLogons", 1),
                 (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0),
             ]
-            _, client_reg_warn = _apply_registry_batch(client_reg_commands, "Client", pct_client_done, report)
+            client_reg_changed, client_reg_warn = _apply_registry_batch(client_reg_commands, "Client", pct_client_done, report)
+            if client_reg_changed:
+                any_changed = True
             warnings.extend(client_reg_warn)
 
         pct_clean = 78 if mode_clean == "client" else 82
+        log_idx_before_clean = len(logs)
         warnings.extend(_clean_stuck_spooler_jobs(report, pct=pct_clean))
+        if any("Membersihkan " in ln and "antrian spooler macet" in ln for ln in logs[log_idx_before_clean:]):
+            any_changed = True
 
-    # 4. Akhiri dengan 1 kali Restart-Service Spooler -Force
-    final_state = _restart_spooler_once(report)
+    # 4. Restart Print Spooler 1x hanya jika ada perubahan ATAU Spooler belum RUNNING
+    current_spooler = get_spooler_status()
+    if (not any_changed) and current_spooler == "RUNNING":
+        final_state = "RUNNING"
+        report(
+            96,
+            "Semua pengaturan sudah sesuai & Print Spooler aktif.",
+            "Seluruh pengaturan Registry/Firewall/Jaringan sudah sesuai dan Print Spooler sudah RUNNING (restart Spooler dilewati agar lebih aman & cepat).",
+        )
+    else:
+        final_state = _restart_spooler_once(report)
+
     total_elapsed = round(time.perf_counter() - t_total, 2)
+    boot_id = get_windows_boot_id()
+    spooler_stuck = (final_state != "RUNNING")
+    setup_status = "pending_restart" if spooler_stuck else "active"
 
-    if final_state != "RUNNING":
+    if spooler_stuck:
         summary = (
             f"Pengaturan utama ({mode_label}) sudah berhasil disimpan ({total_elapsed} dtk), "
             f"namun layanan Print Spooler Windows masih macet ({final_state})."
@@ -1441,6 +1540,8 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
             "mode": mode_clean,
             "spooler_stuck": True,
             "spooler_state": final_state,
+            "setup_status": setup_status,
+            "boot_id": boot_id,
             "warnings": warnings,
             "logs": logs,
             "summary": summary,
@@ -1459,6 +1560,8 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
         "mode": mode_clean,
         "spooler_stuck": False,
         "spooler_state": final_state,
+        "setup_status": setup_status,
+        "boot_id": boot_id,
         "warnings": warnings,
         "logs": logs,
         "summary": summary,

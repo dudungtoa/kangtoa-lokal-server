@@ -30,8 +30,11 @@ from core.printer_manager import (
     force_reset_spooler_queue,
     get_local_ip,
     get_print_jobs,
+    get_spooler_status,
+    get_windows_boot_id,
     is_admin,
     is_windows,
+    reconcile_setup_status,
     setup_printer_environment,
 )
 from datetime import datetime
@@ -96,6 +99,17 @@ def _setup_help_btn_style(theme: str) -> str:
         "border-radius: 17px; font-size: 13px; font-weight: 700; padding: 0px; }"
         "QPushButton:hover { background-color: #2AABEE; color: #FFFFFF; }"
     )
+
+
+_ID_MONTHS = {
+    1: "Jan", 2: "Feb", 3: "Mar", 4: "Apr", 5: "Mei", 6: "Jun",
+    7: "Jul", 8: "Agu", 9: "Sep", 10: "Okt", 11: "Nov", 12: "Des",
+}
+
+
+def _format_setup_time(dt=None) -> str:
+    now = dt or datetime.now()
+    return f"{now.day:02d} {_ID_MONTHS.get(now.month, now.strftime('%b'))} {now.year} {now.hour:02d}:{now.minute:02d}"
 
 
 def _is_retained_job(job: dict) -> bool:
@@ -218,6 +232,15 @@ class SpoolerRecoveryWorker(QThread):
             emit=lambda pct, stage, line: self.progress.emit(pct, stage, line),
         )
         self.done.emit(res)
+
+
+class SetupStatusCheckWorker(QThread):
+    done = Signal(str, str)
+
+    def run(self):
+        boot_id = get_windows_boot_id()
+        spooler_st = get_spooler_status()
+        self.done.emit(boot_id, spooler_st)
 
 
 class UnshareBatchWorker(QThread):
@@ -363,6 +386,7 @@ class PrinterPage(QWidget):
     relaunch_admin_requested = Signal()
     shared_printers_changed = Signal(list)
     setup_mode_changed = Signal(str)
+    setup_status_changed = Signal(dict)
 
     def __init__(
         self,
@@ -374,6 +398,10 @@ class PrinterPage(QWidget):
         prev_shared_printers: list = None,
         check_leftover_shares: bool = True,
         printer_setup_mode: str = "auto",
+        last_setup_mode: str = "",
+        last_setup_status: str = "",
+        last_setup_time: str = "",
+        last_setup_boot_id: str = "",
         parent=None,
     ):
         super().__init__(parent)
@@ -385,7 +413,12 @@ class PrinterPage(QWidget):
         self._saved_setup_mode = str(printer_setup_mode or "auto").strip().lower()
         if self._saved_setup_mode not in ("auto", "host", "client", "hybrid"):
             self._saved_setup_mode = "auto"
+        self._last_setup_mode = str(last_setup_mode or "").strip().lower()
+        self._last_setup_status = str(last_setup_status or "").strip().lower()
+        self._last_setup_time = str(last_setup_time or "").strip()
+        self._last_setup_boot_id = str(last_setup_boot_id or "").strip()
         self._auto_mode_applied = False
+        self._setup_status_worker = None
         self._pending_leftover_shares = list(prev_shared_printers or []) if check_leftover_shares else []
         self._last_reported_shared = None
         self._local_printers = []
@@ -460,6 +493,7 @@ class PrinterPage(QWidget):
             self.setup_mode_combo.setItemText(1, tr("printer_mode_client", lang))
             self.setup_mode_combo.setItemText(2, tr("printer_mode_hybrid", lang))
             self.setup_mode_combo.setToolTip(tr("printer_mode_combo_tip", lang))
+        self._refresh_setup_status_ui()
         self._render_host_cards()
         self._render_client_cards()
         self._render_queue_cards()
@@ -587,6 +621,20 @@ class PrinterPage(QWidget):
         setup_row.addWidget(self.host_setup_help_btn, 0)
         s_lay.addLayout(setup_row)
 
+        # Baris indikator status setup (Belum Dikonfigurasi / Menunggu Restart PC / Aktif)
+        setup_st_row = QHBoxLayout()
+        setup_st_row.setSpacing(8)
+        setup_st_row.setAlignment(Qt.AlignVCenter)
+        self.setup_status_badge = QLabel("Belum Dikonfigurasi")
+        self.setup_status_badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setup_status_detail = QLabel("")
+        self.setup_status_detail.setObjectName("SubtitleLabel")
+        self.setup_status_detail.setWordWrap(True)
+        setup_st_row.addWidget(self.setup_status_badge, 0)
+        setup_st_row.addWidget(self.setup_status_detail, 1)
+        s_lay.addLayout(setup_st_row)
+        self._refresh_setup_status_ui()
+
         self.action_status = QLabel("Siap mengelola printer fisik dan antrian cetak.")
         self.action_status.setObjectName("InfoText")
         self.action_status.setWordWrap(True)
@@ -667,6 +715,7 @@ class PrinterPage(QWidget):
         )
         if hasattr(self, "host_setup_help_btn"):
             self.host_setup_help_btn.setStyleSheet(_setup_help_btn_style(self._theme))
+        self._refresh_setup_status_ui()
         self._render_host_cards()
         self._render_queue_cards()
         self._render_recent_jobs()
@@ -677,7 +726,87 @@ class PrinterPage(QWidget):
             self._listener = PrinterClientListener()
             self._listener.hosts_updated.connect(self._on_hosts_updated)
             self._listener.start()
+        self._reconcile_setup_status_async()
         self.refresh_printers()
+
+    def _reconcile_setup_status_async(self):
+        if self._last_setup_status != "pending_restart" or not is_windows():
+            return
+        if self._setup_status_worker and self._setup_status_worker.isRunning():
+            return
+        self._setup_status_worker = SetupStatusCheckWorker()
+        self._setup_status_worker.done.connect(self._on_setup_status_checked)
+        self._setup_status_worker.start()
+
+    def _on_setup_status_checked(self, current_boot_id: str, spooler_status: str):
+        new_status, changed = reconcile_setup_status(
+            self._last_setup_status,
+            self._last_setup_boot_id,
+            current_boot_id,
+            spooler_status,
+        )
+        if changed:
+            self._last_setup_status = new_status
+            self._last_setup_boot_id = current_boot_id
+            self._emit_setup_status_config()
+            self._refresh_setup_status_ui()
+            mode_short = {"host": "Host", "client": "Client", "hybrid": "Hybrid"}.get(self._last_setup_mode, "Printer")
+            msg = f"Restart PC terdeteksi & Print Spooler aktif: Setup Mode {mode_short} otomatis berstatus Aktif."
+            self.action_status.setText(msg)
+            self.log_emitted.emit(msg)
+
+    def _emit_setup_status_config(self):
+        self.setup_status_changed.emit({
+            "last_setup_mode": self._last_setup_mode,
+            "last_setup_status": self._last_setup_status,
+            "last_setup_time": self._last_setup_time,
+            "last_setup_boot_id": self._last_setup_boot_id,
+        })
+
+    def _refresh_setup_status_ui(self):
+        if not hasattr(self, "setup_status_badge") or not hasattr(self, "host_setup_btn"):
+            return
+        mode_short_map = {"host": "Host", "client": "Client", "hybrid": "Hybrid"}
+        saved_short = mode_short_map.get(self._last_setup_mode, "")
+        selected_mode = str(self.setup_mode_combo.currentData() or "hybrid") if hasattr(self, "setup_mode_combo") else "hybrid"
+        is_light = self._theme == "light"
+        same_mode = bool(saved_short) and (selected_mode == self._last_setup_mode)
+
+        if self._last_setup_status == "active" and saved_short:
+            badge_color = "#16A34A" if is_light else "#22C55E"
+            self.setup_status_badge.setText(f"✓ Setup {saved_short} Aktif")
+            self.setup_status_badge.setStyleSheet(_badge_style(badge_color, self._theme))
+            t_txt = self._last_setup_time or "-"
+            self.setup_status_detail.setText(f"Terakhir diterapkan: {t_txt} • Layanan cetak normal")
+            use_secondary = same_mode
+        elif self._last_setup_status == "pending_restart" and saved_short:
+            badge_color = "#D97706" if is_light else "#F59E0B"
+            self.setup_status_badge.setText("Menunggu Restart PC")
+            self.setup_status_badge.setStyleSheet(_badge_style(badge_color, self._theme))
+            self.setup_status_detail.setText(
+                f"Pengaturan Mode {saved_short} sudah tersimpan. Silakan restart PC satu kali agar aktif."
+            )
+            use_secondary = same_mode
+        else:
+            self.setup_status_badge.setText("Belum Dikonfigurasi")
+            self.setup_status_badge.setStyleSheet(_badge_style("#64748B", self._theme))
+            self.setup_status_detail.setText("Pilih mode di atas lalu klik Terapkan Setup.")
+            use_secondary = False
+
+        # Atur gaya tombol: sekunder 'Terapkan Ulang' bila mode sama & sudah dikonfigurasi; biru terang 'Terapkan Setup' bila belum atau ganti mode
+        is_setup_busy = self._busy and self._busy_target in (("host_setup", "all"), ("spooler_recovery", "all"))
+        if use_secondary:
+            self.host_setup_btn.setObjectName("IconBtn")
+            self.host_setup_btn.setStyleSheet("QPushButton#IconBtn { padding: 0px 14px; font-size: 12px; }")
+            if not is_setup_busy:
+                self.host_setup_btn.setText("Re-apply" if self._lang == "en" else "Terapkan Ulang")
+        else:
+            self.host_setup_btn.setObjectName("PrimaryBtn")
+            self.host_setup_btn.setStyleSheet("QPushButton#PrimaryBtn { padding: 0px 14px; font-size: 12px; }")
+            if not is_setup_busy:
+                self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
+        self.host_setup_btn.style().unpolish(self.host_setup_btn)
+        self.host_setup_btn.style().polish(self.host_setup_btn)
 
     def stop_services(self):
         self._queue_timer.stop()
@@ -691,6 +820,7 @@ class PrinterPage(QWidget):
             self._disable_worker,
             self._host_setup_worker,
             self._spooler_recovery_worker,
+            self._setup_status_worker,
             self._unshare_batch_worker,
             self._connect_worker,
             self._disconnect_worker,
@@ -733,12 +863,14 @@ class PrinterPage(QWidget):
         idx = self.setup_mode_combo.findData(mode)
         if idx >= 0:
             self.setup_mode_combo.setCurrentIndex(idx)
+        self._refresh_setup_status_ui()
 
     def _on_setup_mode_user_selected(self, _index: int):
         mode = str(self.setup_mode_combo.currentData() or "hybrid")
         self._saved_setup_mode = mode
         self._auto_mode_applied = True
         self.setup_mode_changed.emit(mode)
+        self._refresh_setup_status_ui()
 
     def _disconnect_host(self, matched_name: str):
         self._busy = True
@@ -1736,6 +1868,25 @@ class PrinterPage(QWidget):
         }
         mode_label = mode_names.get(selected_mode, "Mode Hybrid")
 
+        # Konfirmasi singkat bila user menekan 'Terapkan Ulang' pada mode yang sudah aktif normal
+        if self._last_setup_status == "active" and selected_mode == self._last_setup_mode:
+            re_box = QMessageBox(self)
+            re_box.setIcon(QMessageBox.Question)
+            re_box.setWindowTitle("Terapkan Ulang Setup?")
+            re_box.setText(
+                f"{mode_label} sudah aktif dan berjalan normal di PC ini.\n\n"
+                "Tetap ingin menerapkan ulang pengaturan?"
+            )
+            re_box.setStyleSheet(get_theme_qss(self._theme))
+            btn_reapply = re_box.addButton("Tetap Terapkan Ulang", QMessageBox.AcceptRole)
+            btn_cancel_re = re_box.addButton("Batal", QMessageBox.RejectRole)
+            btn_reapply.setCursor(Qt.PointingHandCursor)
+            btn_cancel_re.setCursor(Qt.PointingHandCursor)
+            re_box.setDefaultButton(btn_cancel_re)
+            re_box.exec()
+            if re_box.clickedButton() != btn_reapply:
+                return
+
         if not is_admin():
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Information)
@@ -1803,13 +1954,22 @@ class PrinterPage(QWidget):
     def _on_host_setup_done(self, result: dict):
         self._busy = False
         self._busy_target = None
-        self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
         self.host_setup_btn.setEnabled(True)
         self.setup_mode_combo.setEnabled(True)
         self.scan_btn.setEnabled(True)
 
         summary = result.get("summary") or (result.get("logs") or ["Setup Printer selesai."])[-1]
         warnings = result.get("warnings") or []
+
+        if result.get("ok") or result.get("spooler_stuck"):
+            self._last_setup_mode = str(result.get("mode") or self.setup_mode_combo.currentData() or "hybrid")
+            self._last_setup_status = str(
+                result.get("setup_status") or ("pending_restart" if result.get("spooler_stuck") else "active")
+            )
+            self._last_setup_time = _format_setup_time()
+            self._last_setup_boot_id = str(result.get("boot_id") or "")
+            self._emit_setup_status_config()
+        self._refresh_setup_status_ui()
 
         if result.get("ok"):
             self._progress_state = "ok"
@@ -1896,12 +2056,17 @@ class PrinterPage(QWidget):
     def _on_spooler_recovery_done(self, result: dict):
         self._busy = False
         self._busy_target = None
-        self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
         self.host_setup_btn.setEnabled(True)
         self.setup_mode_combo.setEnabled(True)
         self.scan_btn.setEnabled(True)
 
         summary = result.get("summary") or (result.get("logs") or ["Pemulihan Print Spooler selesai."])[-1]
+        self._last_setup_status = "active" if result.get("ok") else "pending_restart"
+        self._last_setup_time = _format_setup_time()
+        if result.get("boot_id"):
+            self._last_setup_boot_id = str(result.get("boot_id"))
+        self._emit_setup_status_config()
+        self._refresh_setup_status_ui()
         if result.get("ok"):
             self._progress_state = "ok"
             self.progress_bar.setValue(100)

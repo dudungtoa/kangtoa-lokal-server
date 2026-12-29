@@ -139,6 +139,10 @@ class MainWindow(QWidget):
             prev_shared_printers=list(self._config.get("last_shared_printers") or []),
             check_leftover_shares=check_leftover_shares,
             printer_setup_mode=str(self._config.get("printer_setup_mode", "auto")),
+            last_setup_mode=str(self._config.get("last_setup_mode", "")),
+            last_setup_status=str(self._config.get("last_setup_status", "")),
+            last_setup_time=str(self._config.get("last_setup_time", "")),
+            last_setup_boot_id=str(self._config.get("last_setup_boot_id", "")),
             parent=self,
         )
         self.localsend_page = LocalSendPage(
@@ -169,6 +173,7 @@ class MainWindow(QWidget):
         self.printer_page.setup_mode_changed.connect(
             lambda mode: self._on_child_config_changed({"printer_setup_mode": mode})
         )
+        self.printer_page.setup_status_changed.connect(self._on_child_config_changed)
 
         self.localsend_page.log_emitted.connect(self.append_log)
         self.localsend_page.status_changed.connect(self.localsend_status_changed.emit)
