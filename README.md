@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.2.7--beta-2AABEE?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-0.2.8--beta-2AABEE?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20VPS-0F172A?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square" alt="Python" />
@@ -39,27 +39,19 @@ Saya membangun **KLS (KangToa Lokal Server)** sebagai proyek open source gratis 
 
 Pilih salah satu dari dua metode instalasi di bawah ini. Seluruh aplikasi akan dipasang rapi di folder `%USERPROFILE%\Documents\KLS` beserta pintasan Desktop **KLS - KangToa Lokal Server**.
 
-### Opsi A — Instalasi Otomatis lewat CMD / PowerShell (1 Baris Copas)
+### Opsi A — Instalasi Otomatis lewat PowerShell (1 Baris Copas)
 
-Cocok untuk Admin IT, volunteer, maupun pengguna yang ingin serba otomatis. Perintah di bawah ini **aman dijalankan meskipun CMD/PowerShell dibuka sebagai Administrator** (otomatis keluar dari `C:\Windows\system32`), langsung mengarah ke `%USERPROFILE%\Documents\KLS`, otomatis mengecek & memasang **Git** dan **Python 3.12** via `winget` jika belum ada (tanpa perlu restart CMD), melakukan `git clone` / `git pull`, lalu menjalankan `install.bat`.
-
-**1. Menggunakan Command Prompt (CMD):**
-
-Buka **Command Prompt (CMD)**, salin seluruh perintah satu baris berikut, tempel, lalu tekan **Enter**:
-
-```cmd
-if not exist "%USERPROFILE%\Documents" mkdir "%USERPROFILE%\Documents" & cd /d "%USERPROFILE%\Documents" & (where git >nul 2>&1 || if not exist "C:\Program Files\Git\cmd\git.exe" winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements) & set "PATH=C:\Program Files\Git\cmd;%LOCALAPPDATA%\Programs\Git\cmd;%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python311;%ProgramFiles%\Python312;%ProgramFiles%\Python311;%PATH%" & (python -c "import sys; assert sys.hexversion>=0x030a0000" >nul 2>&1 || winget install --id Python.Python.3.12 -e --source winget --accept-package-agreements --accept-source-agreements) & (if exist "%USERPROFILE%\Documents\KLS\.git" (git -C "%USERPROFILE%\Documents\KLS" pull) else (git clone https://github.com/dudungtoa/kangtoa-lokal-server.git "%USERPROFILE%\Documents\KLS")) && cd /d "%USERPROFILE%\Documents\KLS" && install.bat
-```
-
-**2. Menggunakan Windows PowerShell / Terminal:**
-
-Jika Anda memakai **PowerShell** atau **Windows Terminal**, gunakan perintah satu baris berikut:
+Cocok untuk Admin IT, volunteer, maupun pengguna yang ingin serba otomatis. Buka **PowerShell** (atau **Windows Terminal**), salin perintah satu baris pendek berikut, tempel, lalu tekan **Enter**:
 
 ```powershell
-$d="$env:USERPROFILE\Documents\KLS"; New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\Documents" | Out-Null; Set-Location "$env:USERPROFILE\Documents"; if(-not (Get-Command git -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\Git\cmd\git.exe")){ winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements }; $env:Path="C:\Program Files\Git\cmd;$env:LOCALAPPDATA\Programs\Git\cmd;$env:LOCALAPPDATA\Programs\Python\Python312;$env:LOCALAPPDATA\Programs\Python\Python311;$env:ProgramFiles\Python312;$env:ProgramFiles\Python311;$env:Path"; $pyOk=$false; try{ & python -c "import sys; assert sys.hexversion>=0x030a0000" 2>$null; if($LASTEXITCODE -eq 0){$pyOk=$true} }catch{}; if(-not $pyOk){ winget install --id Python.Python.3.12 -e --source winget --accept-package-agreements --accept-source-agreements }; if(Test-Path "$d\.git"){ & git -C $d pull } else { & git clone https://github.com/dudungtoa/kangtoa-lokal-server.git $d }; if($LASTEXITCODE -eq 0){ Set-Location $d; & .\install.bat }
+irm https://raw.githubusercontent.com/dudungtoa/kangtoa-lokal-server/main/setup.ps1 | iex
 ```
 
-> **Catatan:** Setelah `install.bat` selesai, virtual environment, seluruh dependensi, peluncur `run_kls.bat`, dan pintasan Desktop akan siap dan aplikasi KLS akan langsung terbuka otomatis.
+Skrip `setup.ps1` aman dijalankan meskipun PowerShell dibuka sebagai Administrator (otomatis keluar dari `C:\Windows\System32`) dan akan mengerjakan seluruh tahap berikut secara otomatis:
+- Membuat folder instalasi standar `%USERPROFILE%\Documents\KLS`.
+- Mengecek & memasang **Git** via `winget` bila belum ada, lalu otomatis mengatur `git config --global http.sslBackend openssl` agar bebas error SSL Windows.
+- Mengecek & memasang **Python 3.12** via `winget` bila Python 3.10+ belum terpasang.
+- Menjalankan `git clone --depth 1` (atau `git pull` jika folder `.git` sudah ada), lalu langsung menjalankan `install.bat` untuk menyiapkan virtual environment, dependensi, peluncur `run_kls.bat`, pintasan Desktop, dan membuka KLS.
 
 ---
 
@@ -79,6 +71,20 @@ Cocok untuk pengguna awam yang tidak ingin membuka Command Prompt sama sekali:
 7. Tunggu hingga proses instalasi selesai:
    - Skrip otomatis mengecek Python 3.10+ (dan memasang Python 3.12 lewat `winget` jika belum terpasang), menyiapkan virtual environment, mengunduh dependensi, membuat pintasan Desktop **KLS - KangToa Lokal Server**, lalu langsung membuka aplikasi KLS.
    - Jika komputer tidak memiliki `winget` dan belum terpasang Python, skrip akan menampilkan tautan unduhan Python 3.12 resmi beserta panduan singkatnya.
+
+---
+
+### Pemecahan Masalah (Troubleshooting)
+
+* **`git clone` gagal dengan error `SEC_E_DECRYPT_FAILURE` (`0x80090330`):**
+  Jalankan perintah berikut di PowerShell atau CMD agar Git memakai backend OpenSSL, lalu ulangi proses instalasi:
+  ```powershell
+  git config --global http.sslBackend openssl
+  ```
+* **`pip install` gagal dengan error `DECRYPTION_FAILED_OR_BAD_RECORD_MAC` saat mengunduh `PySide6`:**
+  Error ini biasanya terjadi karena koneksi Wi-Fi tidak stabil saat mengunduh paket berukuran besar (~130 MB). **Jalankan ulang `install.bat`** (cache `pip` otomatis menyimpan paket yang sudah selesai diunduh sehingga tidak mengulang dari awal) atau **beralih sementara ke koneksi yang lebih stabil** seperti **hotspot HP** atau **kabel LAN**.
+* **Jangan menyalin perintah panjang ke CMD Administrator (`C:\Windows\System32`):**
+  Hindari menempel perintah instalasi panjang langsung ke jendela CMD Administrator (`System32`) karena rawan terpotong/gagal jalan dan berisiko salah folder. Gunakan perintah satu baris pendek di **PowerShell** pada **Opsi A**, atau gunakan **Opsi B (Download ZIP)** jika tidak ingin membuka terminal.
 
 ## Kontribusi Open Source
 Proyek ini memakai lisensi **MIT License**. Anda bebas mengunduh, memakai di kantor, memodifikasi, dan mengirim fitur baru lewat Pull Request di repositori ini.

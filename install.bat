@@ -89,7 +89,7 @@ if errorlevel 1 (
     echo [PERINGATAN] Pembaruan pip dilewati, melanjutkan instalasi dependensi utama...
 )
 
-"%VENV_PY%" -m pip install -r "%INSTALL_DIR%\requirements.txt"
+"%VENV_PY%" -m pip install --default-timeout=120 --retries=10 -r "%INSTALL_DIR%\requirements.txt"
 if errorlevel 1 goto :err_pip
 
 echo [INFO] Memverifikasi modul inti (PySide6, requests, Pillow)...
@@ -252,9 +252,12 @@ exit /b 1
 :err_pip
 echo.
 echo [ERROR] Gagal memasang dependensi Python dari requirements.txt (PySide6, requests, Pillow).
-echo         Alasan: Koneksi internet terputus, diblokir firewall/proxy, atau pip gagal mengunduh paket.
-echo         Tindak lanjut: Periksa koneksi internet Anda (pastikan akses ke pypi.org lancar),
-echo         lalu jalankan kembali install.bat.
+echo         Alasan: Koneksi internet tidak stabil/terputus, error SSL (misalnya DECRYPTION_FAILED_OR_BAD_RECORD_MAC),
+echo         atau akses ke pypi.org diblokir firewall/proxy.
+echo         Tindak lanjut:
+echo         1. Coba jalankan ulang install.bat (cache pip otomatis menyimpan paket yang sudah terunduh).
+echo         2. Jika masih gagal saat mengunduh paket besar seperti PySide6, beralih sementara ke
+echo            koneksi yang lebih stabil (kabel LAN atau hotspot HP), lalu jalankan kembali install.bat.
 echo.
 pause
 exit /b 1
