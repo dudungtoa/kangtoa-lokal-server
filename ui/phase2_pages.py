@@ -3,8 +3,8 @@ import socket
 from PySide6.QtCore import QTimer, QUrl, Qt, QThread, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QStyledItemDelegate, QVBoxLayout, QWidget
 )
 from core.i18n import tr
 from core.localsend_sync import (
@@ -30,7 +30,7 @@ from core.printer_manager import (
     get_print_jobs,
     is_admin,
     is_windows,
-    setup_host_printer_environment,
+    setup_printer_environment,
 )
 from datetime import datetime
 from ui.help_drawer import HelpDialog
@@ -183,9 +183,14 @@ class HostSetupWorker(QThread):
     progress = Signal(int, str, str)
     done = Signal(dict)
 
+    def __init__(self, mode: str = "hybrid"):
+        super().__init__()
+        self.mode = mode
+
     def run(self):
-        res = setup_host_printer_environment(
-            progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+        res = setup_printer_environment(
+            mode=self.mode,
+            emit=lambda pct, stage, line: self.progress.emit(pct, stage, line),
         )
         self.done.emit(res)
 
@@ -332,6 +337,7 @@ class PrinterPage(QWidget):
     status_changed = Signal(bool, str)
     relaunch_admin_requested = Signal()
     shared_printers_changed = Signal(list)
+    setup_mode_changed = Signal(str)
 
     def __init__(
         self,
@@ -342,6 +348,7 @@ class PrinterPage(QWidget):
         auto_unshare_on_exit: bool = True,
         prev_shared_printers: list = None,
         check_leftover_shares: bool = True,
+        printer_setup_mode: str = "auto",
         parent=None,
     ):
         super().__init__(parent)
@@ -350,6 +357,10 @@ class PrinterPage(QWidget):
         self._branch_name = (branch_name or "KANTOR-UTAMA").strip()
         self._device_name = (device_name or socket.gethostname()).strip()
         self._auto_unshare_on_exit = bool(auto_unshare_on_exit)
+        self._saved_setup_mode = str(printer_setup_mode or "auto").strip().lower()
+        if self._saved_setup_mode not in ("auto", "host", "client", "hybrid"):
+            self._saved_setup_mode = "auto"
+        self._auto_mode_applied = False
         self._pending_leftover_shares = list(prev_shared_printers or []) if check_leftover_shares else []
         self._last_reported_shared = None
         self._local_printers = []
@@ -418,6 +429,11 @@ class PrinterPage(QWidget):
             self.host_setup_btn.setText(tr("printer_host_setup", lang))
         self.host_setup_btn.setToolTip(tr("printer_host_setup_tip", lang))
         self.host_setup_help_btn.setToolTip(tr("printer_host_setup_help_tip", lang))
+        if hasattr(self, "setup_mode_combo"):
+            self.setup_mode_combo.setItemText(0, tr("printer_mode_host", lang))
+            self.setup_mode_combo.setItemText(1, tr("printer_mode_client", lang))
+            self.setup_mode_combo.setItemText(2, tr("printer_mode_hybrid", lang))
+            self.setup_mode_combo.setToolTip(tr("printer_mode_combo_tip", lang))
         self._render_host_cards()
         self._render_client_cards()
         self._render_queue_cards()
@@ -491,12 +507,35 @@ class PrinterPage(QWidget):
         self.compact_btn.setCheckable(True)
         self.compact_btn.clicked.connect(self._toggle_compact_mode)
         btn_row.addWidget(self.compact_btn)
-        btn_row.addStretch()
+
+        if is_windows() and not is_admin():
+            self.admin_btn = QPushButton("Admin")
+            self.admin_btn.setObjectName("IconBtn")
+            self.admin_btn.setMinimumHeight(28)
+            self.admin_btn.setCursor(Qt.PointingHandCursor)
+            self.admin_btn.setToolTip("Jalankan sebagai Administrator")
+            self.admin_btn.clicked.connect(self.relaunch_admin_requested.emit)
+            btn_row.addWidget(self.admin_btn)
+        else:
+            btn_row.addStretch()
         s_lay.addLayout(btn_row)
 
-        # Baris aksi pinned: Setup Host 1-Klik + ikon panduan (?) + tombol Admin bila Non-Admin
+        # Baris aksi pinned: Dropdown 3 Mode (Host / Client / Hybrid) + Terapkan Setup + ikon panduan (?)
         setup_row = QHBoxLayout()
         setup_row.setSpacing(6)
+        self.setup_mode_combo = QComboBox()
+        self.setup_mode_combo.setItemDelegate(QStyledItemDelegate(self.setup_mode_combo))
+        self.setup_mode_combo.setMinimumHeight(28)
+        self.setup_mode_combo.setCursor(Qt.PointingHandCursor)
+        self.setup_mode_combo.addItem(tr("printer_mode_host", self._lang), "host")
+        self.setup_mode_combo.addItem(tr("printer_mode_client", self._lang), "client")
+        self.setup_mode_combo.addItem(tr("printer_mode_hybrid", self._lang), "hybrid")
+        self.setup_mode_combo.setToolTip(tr("printer_mode_combo_tip", self._lang))
+        initial_mode = self._saved_setup_mode if self._saved_setup_mode in ("host", "client", "hybrid") else "hybrid"
+        self._select_setup_mode(initial_mode)
+        self.setup_mode_combo.activated.connect(self._on_setup_mode_user_selected)
+        setup_row.addWidget(self.setup_mode_combo, 1)
+
         self.host_setup_btn = QPushButton(tr("printer_host_setup", self._lang))
         self.host_setup_btn.setObjectName("PrimaryBtn")
         self.host_setup_btn.setMinimumHeight(28)
@@ -513,16 +552,6 @@ class PrinterPage(QWidget):
             lambda: HelpDialog("host_setup", self._theme, self, lang=self._lang).exec()
         )
         setup_row.addWidget(self.host_setup_help_btn)
-        setup_row.addStretch()
-
-        if is_windows() and not is_admin():
-            self.admin_btn = QPushButton("Admin")
-            self.admin_btn.setObjectName("IconBtn")
-            self.admin_btn.setMinimumHeight(28)
-            self.admin_btn.setCursor(Qt.PointingHandCursor)
-            self.admin_btn.setToolTip("Jalankan sebagai Administrator")
-            self.admin_btn.clicked.connect(self.relaunch_admin_requested.emit)
-            setup_row.addWidget(self.admin_btn)
         s_lay.addLayout(setup_row)
 
         self.action_status = QLabel("Siap mengelola printer fisik dan antrian cetak.")
@@ -664,10 +693,22 @@ class PrinterPage(QWidget):
                 return cname
         return ""
 
+    def _select_setup_mode(self, mode: str):
+        idx = self.setup_mode_combo.findData(mode)
+        if idx >= 0:
+            self.setup_mode_combo.setCurrentIndex(idx)
+
+    def _on_setup_mode_user_selected(self, _index: int):
+        mode = str(self.setup_mode_combo.currentData() or "hybrid")
+        self._saved_setup_mode = mode
+        self._auto_mode_applied = True
+        self.setup_mode_changed.emit(mode)
+
     def _disconnect_host(self, matched_name: str):
         self._busy = True
         self._busy_target = ("disconnect", matched_name)
         self.host_setup_btn.setEnabled(False)
+        self.setup_mode_combo.setEnabled(False)
         self.action_status.setText(f"Memutus koneksi dari {matched_name}...")
         self._render_client_cards()
         self._disconnect_worker = DisconnectPrinterWorker(matched_name)
@@ -691,6 +732,7 @@ class PrinterPage(QWidget):
         self._busy = False
         self._busy_target = None
         self.host_setup_btn.setEnabled(True)
+        self.setup_mode_combo.setEnabled(True)
         msg = result.get("msg") or "Proses putus koneksi selesai."
         self.action_status.setText(msg)
         self.log_emitted.emit(msg)
@@ -708,6 +750,12 @@ class PrinterPage(QWidget):
             self.role_lbl.setText(f"Mode Host • {len(printers)} printer fisik")
         else:
             self.role_lbl.setText("Mode Client • Tidak ada printer USB/fisik")
+
+        # Auto-recommend mode saat pertama kali dibuka ('auto'): 0 printer -> Client, >=1 printer -> Hybrid
+        if self._saved_setup_mode == "auto" and not self._auto_mode_applied:
+            self._auto_mode_applied = True
+            recommended = "hybrid" if len(printers) >= 1 else "client"
+            self._select_setup_mode(recommended)
 
         if shared:
             if self._broadcaster and self._broadcaster.isRunning():
@@ -993,6 +1041,8 @@ class PrinterPage(QWidget):
     def _render_host_cards(self):
         if hasattr(self, "host_setup_btn"):
             self.host_setup_btn.setEnabled(not self._busy)
+        if hasattr(self, "setup_mode_combo"):
+            self.setup_mode_combo.setEnabled(not self._busy)
         _clear_layout(self.host_list_layout)
         if not self._local_printers:
             card = QFrame()
@@ -1637,19 +1687,26 @@ class PrinterPage(QWidget):
         if self._busy:
             return
         if not is_windows():
-            msg = "Setup Host Printer 1-Klik hanya berjalan di Windows."
+            msg = "Setup Printer Otomatis hanya berjalan di Windows."
             self.action_status.setText(msg)
             self.log_emitted.emit(msg)
             return
+
+        selected_mode = str(self.setup_mode_combo.currentData() or "hybrid")
+        mode_names = {
+            "host": "Mode Host",
+            "client": "Mode Client",
+            "hybrid": "Mode Hybrid (Host + Client)",
+        }
+        mode_label = mode_names.get(selected_mode, "Mode Hybrid")
 
         if not is_admin():
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Information)
             box.setWindowTitle("Butuh Akses Administrator")
             box.setText(
-                "Setup Host Printer 1-Klik memerlukan hak akses Administrator (UAC) untuk mengatur "
-                "profil jaringan Private, Firewall Windows, Registry anti-0x0000011b, menghapus status Offline, "
-                "dan me-restart layanan Print Spooler.\n\n"
+                f"Terapkan Setup ({mode_label}) memerlukan hak akses Administrator (UAC) untuk "
+                "mengatur profil jaringan Private, Firewall/Registry Windows, dan menyegarkan layanan Print Spooler.\n\n"
                 "Jalankan ulang KLS sebagai Administrator sekarang? (Akan langsung terbuka di tab Printer)"
             )
             box.setStyleSheet(get_theme_qss(self._theme))
@@ -1660,7 +1717,7 @@ class PrinterPage(QWidget):
             box.setDefaultButton(btn_admin)
             box.exec()
             if box.clickedButton() == btn_admin:
-                self.log_emitted.emit("Meminta elevasi Administrator (UAC) untuk Setup Host Printer...")
+                self.log_emitted.emit(f"Meminta elevasi Administrator (UAC) untuk Setup Printer ({mode_label})...")
                 self.relaunch_admin_requested.emit()
             return
 
@@ -1672,7 +1729,7 @@ class PrinterPage(QWidget):
             warn_box.setText(
                 f"Saat ini masih ada {active_count} dokumen aktif di antrian cetak lokal.\n"
                 "Restart Print Spooler dapat menghentikan sementara cetakan yang sedang berlangsung.\n\n"
-                "Tetap lanjutkan Setup Host 1-Klik sekarang?"
+                f"Tetap lanjutkan Setup ({mode_label}) sekarang?"
             )
             warn_box.setStyleSheet(get_theme_qss(self._theme))
             btn_yes = warn_box.addButton("Lanjutkan", QMessageBox.AcceptRole)
@@ -1684,21 +1741,25 @@ class PrinterPage(QWidget):
             if warn_box.clickedButton() != btn_yes:
                 return
 
+        self._saved_setup_mode = selected_mode
+        self.setup_mode_changed.emit(selected_mode)
+
         self._busy = True
         self._busy_target = ("host_setup", "all")
         self._progress_state = "running"
         self.scan_btn.setEnabled(False)
         self.host_setup_btn.setEnabled(False)
+        self.setup_mode_combo.setEnabled(False)
         self.host_setup_btn.setText("Memproses...")
         self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("running")))
         self.progress_bar.setValue(5)
         self.progress_bar.show()
         self._render_host_cards()
         self._render_client_cards()
-        self.action_status.setText("[5%] Menjalankan Setup Host Printer 1-Klik...")
-        self.log_emitted.emit("Memulai Setup Host Printer 1-Klik...")
+        self.action_status.setText(f"[5%] Menjalankan Setup Printer ({mode_label})...")
+        self.log_emitted.emit(f"Memulai Setup Printer Otomatis — {mode_label}...")
 
-        self._host_setup_worker = HostSetupWorker()
+        self._host_setup_worker = HostSetupWorker(mode=selected_mode)
         self._host_setup_worker.progress.connect(self._on_worker_progress)
         self._host_setup_worker.done.connect(self._on_host_setup_done)
         self._host_setup_worker.start()
@@ -1708,9 +1769,10 @@ class PrinterPage(QWidget):
         self._busy_target = None
         self.host_setup_btn.setText(tr("printer_host_setup", self._lang))
         self.host_setup_btn.setEnabled(True)
+        self.setup_mode_combo.setEnabled(True)
         self.scan_btn.setEnabled(True)
 
-        summary = result.get("summary") or (result.get("logs") or ["Setup Host Printer selesai."])[-1]
+        summary = result.get("summary") or (result.get("logs") or ["Setup Printer selesai."])[-1]
         warnings = result.get("warnings") or []
 
         if result.get("ok"):
@@ -1719,7 +1781,7 @@ class PrinterPage(QWidget):
             self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
             self.action_status.setText(f"[100%] {summary}")
             show_toast(
-                "Setup Host Printer Selesai",
+                "Setup Printer Selesai",
                 summary,
                 accent="#F59E0B" if warnings else "#16A34A",
                 theme=self._theme,
@@ -1728,7 +1790,7 @@ class PrinterPage(QWidget):
             self._progress_state = "error"
             self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("error")))
             self.action_status.setText(summary)
-            show_toast("Setup Host Gagal", summary, accent="#DC2626", theme=self._theme)
+            show_toast("Setup Printer Gagal", summary, accent="#DC2626", theme=self._theme)
 
         self.refresh_printers()
 

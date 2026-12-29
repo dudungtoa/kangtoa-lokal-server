@@ -18,6 +18,7 @@ DEFAULT_CONFIG = {
     "branch_name": "KANTOR-UTAMA",
     "auto_unshare_on_exit": True,
     "last_shared_printers": [],
+    "printer_setup_mode": "auto",
     "speedtest_history": [],
 }
 

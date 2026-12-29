@@ -138,6 +138,7 @@ class MainWindow(QWidget):
             auto_unshare_on_exit=bool(self._config.get("auto_unshare_on_exit", True)),
             prev_shared_printers=list(self._config.get("last_shared_printers") or []),
             check_leftover_shares=check_leftover_shares,
+            printer_setup_mode=str(self._config.get("printer_setup_mode", "auto")),
             parent=self,
         )
         self.localsend_page = LocalSendPage(
@@ -164,6 +165,9 @@ class MainWindow(QWidget):
         self.printer_page.relaunch_admin_requested.connect(self.relaunch_admin_requested.emit)
         self.printer_page.shared_printers_changed.connect(
             lambda names: self._on_child_config_changed({"last_shared_printers": list(names)})
+        )
+        self.printer_page.setup_mode_changed.connect(
+            lambda mode: self._on_child_config_changed({"printer_setup_mode": mode})
         )
 
         self.localsend_page.log_emitted.connect(self.append_log)

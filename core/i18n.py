@@ -54,9 +54,18 @@ TRANSLATIONS = {
         "printer_connect": "Sambung",
         "printer_scan": "↻ Pindai Ulang",
         "printer_guide_client": "Panduan Cetak Client",
-        "printer_host_setup": "Setup Host 1-Klik",
-        "printer_host_setup_tip": "Atur otomatis jaringan Private, Firewall, Registry anti-0x0000011b, hapus Offline, dan Restart Spooler",
-        "printer_host_setup_help_tip": "Panduan singkat tentang Setup Host 1-Klik",
+        "printer_host_setup": "Terapkan Setup",
+        "printer_host_setup_tip": "Jalankan pengaturan otomatis Windows sesuai mode yang dipilih di dropdown (Private Network, Firewall, Registry, & Restart Spooler)",
+        "printer_host_setup_help_tip": "Panduan memilih Mode Host, Mode Client, dan Mode Hybrid",
+        "printer_mode_host": "Mode Host (Hanya berbagi printer)",
+        "printer_mode_client": "Mode Client (Hanya numpang cetak)",
+        "printer_mode_hybrid": "Mode Hybrid (Host + Client sekaligus)",
+        "printer_mode_combo_tip": (
+            "Pilih peran komputer ini:\n"
+            "• Mode Host: hanya membagikan printer yang tercolok di PC ini.\n"
+            "• Mode Client: laptop yang hanya mencetak ke printer PC lain.\n"
+            "• Mode Hybrid: PC yang mencolok printer sendiri sekaligus mencetak ke printer PC lain."
+        ),
         "job_pause": "Jeda",
         "job_resume": "Lanjut",
         "job_cancel": "Batal",
@@ -139,9 +148,18 @@ TRANSLATIONS = {
         "printer_connect": "Connect",
         "printer_scan": "↻ Rescan",
         "printer_guide_client": "Client Print Guide",
-        "printer_host_setup": "1-Click Host Setup",
-        "printer_host_setup_tip": "Auto-configure Private network, Firewall, anti-0x0000011b Registry, clear Offline status, and Restart Spooler",
-        "printer_host_setup_help_tip": "Quick guide for 1-Click Host Setup",
+        "printer_host_setup": "Apply Setup",
+        "printer_host_setup_tip": "Run automatic Windows printer setup for the selected mode (Private Network, Firewall, Registry, & Restart Spooler)",
+        "printer_host_setup_help_tip": "Guide to choosing Host, Client, and Hybrid Modes",
+        "printer_mode_host": "Host Mode (Share printers only)",
+        "printer_mode_client": "Client Mode (Print to network only)",
+        "printer_mode_hybrid": "Hybrid Mode (Host + Client)",
+        "printer_mode_combo_tip": (
+            "Select this PC's role:\n"
+            "• Host Mode: only shares locally plugged-in printers.\n"
+            "• Client Mode: laptop that only prints to shared printers on other PCs.\n"
+            "• Hybrid Mode: shares its own printer AND prints to printers on other PCs."
+        ),
         "job_pause": "Pause",
         "job_resume": "Resume",
         "job_cancel": "Cancel",

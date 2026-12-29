@@ -973,150 +973,341 @@ def _disable_password_protected_sharing_if_private(emit, pct: int = 58) -> tuple
     return changed, warnings
 
 
-def setup_host_printer_environment(progress_cb=None) -> dict:
-    """Setup lingkungan Host Printer Windows dalam 1 klik tanpa men-share printer baru secara otomatis.
+def _is_private_network_active() -> tuple:
+    """Memeriksa apakah minimal ada satu profil jaringan aktif berstatus Private.
 
-    Tahapan:
-    1. Ubah profil jaringan Public -> Private (tanpa menyentuh Domain).
-    2. Aktifkan Firewall File & Printer Sharing (locale-safe) + SMB 445 + UDP Discovery.
-    3. Terapkan 6 kunci Registry anti-0x0000011b & kompatibilitas Windows 11 24H2 (termasuk RpcProtocols=7).
-    4. Hapus status WorkOffline ($false) khusus printer fisik lokal.
-    5. Pastikan KeepPrintedJobs=$true untuk printer fisik yang sudah dibagikan (Shared).
-    6. Restart layanan Print Spooler dan verifikasi status RUNNING.
+    Mengembalikan (is_private: bool, detected_cats: str, warn_msg: str).
     """
-    logs = []
+    try:
+        ps_chk = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$cats = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.NetworkCategory }); "
+            "if ($cats -contains 'Private') { Write-Output 'PRIVATE_OK' } "
+            "else { Write-Output ('NON_PRIVATE|' + ($cats -join ',')) }"
+        )
+        res = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_chk], timeout=10)
+        detected = ""
+        for ln in (res.stdout or "").splitlines():
+            s = ln.strip()
+            if s == "PRIVATE_OK":
+                return True, "Private", ""
+            if s.startswith("NON_PRIVATE|"):
+                detected = s.split("|", 1)[1].strip()
+        return False, detected or "tidak diketahui", ""
+    except Exception as e:
+        return False, "tidak diketahui", f"Peringatan cek profil jaringan Private: {type(e).__name__}"
+
+
+def _apply_registry_batch(reg_commands: list, label: str, pct: int, emit) -> tuple:
+    """Menerapkan daftar kunci REG_DWORD secara non-fatal; mengembalikan (changed: bool, warnings: list)."""
     warnings = []
-    t_total = time.perf_counter()
-
-    def emit(pct: int, stage: str, log_line: str = ""):
-        if log_line:
-            logs.append(log_line)
-        if progress_cb:
-            try:
-                progress_cb(pct, stage, log_line)
-            except Exception:
-                pass
-
-    if not is_windows():
-        msg = "Setup Host Printer hanya berjalan di Windows."
-        emit(0, msg, msg)
-        return {"ok": False, "warnings": warnings, "logs": logs, "summary": msg}
-
-    if not is_admin():
-        msg = "Butuh akses Administrator untuk menjalankan Setup Host Printer 1-Klik."
-        emit(0, msg, msg)
-        return {"ok": False, "warnings": warnings, "logs": logs, "summary": msg}
-
-    emit(5, "Memulai Setup Host Printer 1-Klik...", "Validasi akses Administrator berhasil. Memulai Setup Host Printer 1-Klik.")
-
-    # 1. Profil jaringan Public -> Private
-    warnings.extend(_set_public_networks_private(emit))
-
-    # 2. Firewall locale-safe (@FirewallAPI.dll,-28502) + SMB 445 + UDP Discovery
-    warnings.extend(_enable_host_firewall_locale_safe(emit))
-
-    # 3. 6 Kunci Registry anti-0x0000011b & Windows 11 24H2
-    emit(48, "Menerapkan Registry anti-0x0000011b & Windows 11...")
-    reg_commands = [
-        (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
-        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol", 1),
-        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcProtocols", 7),
-        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
-        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
-        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
-    ]
-    t_reg = time.perf_counter()
-    reg_ok = 0
-    reg_changed = 0
+    t0 = time.perf_counter()
+    ok_count = 0
+    changed_count = 0
     for key_path, value_name, expected_val in reg_commands:
-        if _reg_dword_equals(key_path, value_name, expected_val):
-            reg_ok += 1
-            continue
         try:
+            if _reg_dword_equals(key_path, value_name, expected_val):
+                ok_count += 1
+                continue
             r = _run_cmd(
                 ["reg", "add", key_path, "/v", value_name, "/t", "REG_DWORD", "/d", str(expected_val), "/f"],
                 timeout=10,
             )
             if r.returncode == 0:
-                reg_ok += 1
-                reg_changed += 1
+                ok_count += 1
+                changed_count += 1
             else:
                 err_txt = (r.stderr or r.stdout).strip()[:120]
                 warnings.append(f"Registry {value_name} gagal diperbarui: {err_txt}")
-                emit(54, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {err_txt}")
         except Exception as e:
-            err_txt = f"{type(e).__name__}: {str(e)[:120]}"
-            warnings.append(f"Registry {value_name} gagal diperbarui: {err_txt}")
-            emit(54, f"Peringatan Registry {value_name}...", f"Peringatan Registry {value_name}: {err_txt}")
+            warnings.append(f"Registry {value_name} error: {type(e).__name__}: {str(e)[:100]}")
 
-    reg_elapsed = round(time.perf_counter() - t_reg, 2)
-    if reg_changed > 0:
+    elapsed = round(time.perf_counter() - t0, 2)
+    if changed_count > 0:
         emit(
-            60,
-            f"Registry diperbarui ({reg_ok}/{len(reg_commands)} kunci).",
-            f"Registry anti-0x0000011b & Win11 24H2 diterapkan ({reg_changed} diperbarui, {reg_ok}/{len(reg_commands)} sesuai, {reg_elapsed} dtk).",
+            pct,
+            f"Registry {label} diperbarui ({ok_count}/{len(reg_commands)}).",
+            f"Registry {label} diterapkan ({changed_count} diperbarui, {ok_count}/{len(reg_commands)} sesuai, {elapsed} dtk).",
         )
     else:
         emit(
-            60,
-            f"Registry sudah sesuai ({reg_ok}/{len(reg_commands)} kunci).",
-            f"Seluruh Registry ({reg_ok}/{len(reg_commands)} kunci, termasuk RpcProtocols=7) sudah sesuai ({reg_elapsed} dtk).",
+            pct,
+            f"Registry {label} sudah sesuai ({ok_count}/{len(reg_commands)}).",
+            f"Seluruh Registry {label} ({ok_count}/{len(reg_commands)} kunci) sudah sesuai ({elapsed} dtk).",
         )
+    if warnings:
+        emit(pct, f"Peringatan non-fatal Registry {label}.", f"Peringatan Registry {label}: {'; '.join(warnings)}")
+    return (changed_count > 0), warnings
 
-    # 3b. Nonaktifkan Password Protected Sharing secara aman (khusus jaringan Private)
-    _pps_changed, pps_warnings = _disable_password_protected_sharing_if_private(emit, pct=62)
-    warnings.extend(pps_warnings)
 
-    # 4. Hapus status WorkOffline khusus printer fisik lokal
-    physical_printers = detect_physical_printers()
-    warnings.extend(_clear_physical_printers_offline_flag(physical_printers, emit))
+def _clean_stuck_spooler_jobs(emit, pct: int = 76) -> list:
+    """Membersihkan antrian cetak yang macet/error secara non-fatal tanpa menghapus cache KeepPrintedJobs."""
+    warnings = []
+    emit(pct, "Memeriksa dan membersihkan antrian spooler yang macet...")
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$removed = 0; "
+        "try { "
+        "$printers = @(Get-Printer -ErrorAction SilentlyContinue); "
+        "foreach ($pr in $printers) { "
+        "$jobs = @(Get-PrintJob -PrinterName $pr.Name -ErrorAction SilentlyContinue); "
+        "foreach ($j in $jobs) { "
+        "$st = [string]$j.JobStatus; "
+        "if (($st -match 'Error|Blocked|Deleted|Deleting|UserIntervention') -and ($st -notmatch 'Printed|Retained|Complete')) { "
+        "try { Remove-PrintJob -PrinterName $pr.Name -ID $j.Id -ErrorAction Stop; $removed++ } catch {} "
+        "} "
+        "} "
+        "}; "
+        "Write-Output ('CLEANED|' + $removed) "
+        "} catch { "
+        "Write-Output ('ERR|' + $_.Exception.Message) "
+        "}"
+    )
+    t0 = time.perf_counter()
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            timeout=15,
+        )
+        elapsed = round(time.perf_counter() - t0, 2)
+        cleaned_cnt = None
+        for raw_line in (res.stdout or "").splitlines():
+            parts = raw_line.strip().split("|", 1)
+            if len(parts) == 2 and parts[0] == "CLEANED":
+                cleaned_cnt = int(parts[1] or 0)
+            elif len(parts) == 2 and parts[0] == "ERR":
+                warnings.append(f"Pembersihan antrian macet dilewati: {parts[1][:120]}")
+        if cleaned_cnt is not None:
+            if cleaned_cnt > 0:
+                emit(pct, f"{cleaned_cnt} antrian macet dibersihkan.", f"Membersihkan {cleaned_cnt} antrian spooler macet ({elapsed} dtk).")
+            else:
+                emit(pct, "Tidak ada antrian spooler macet.", f"Antrian spooler bersih, tidak ada job macet ({elapsed} dtk).")
+        elif warnings:
+            emit(pct, "Peringatan pembersihan spooler.", warnings[-1])
+    except subprocess.TimeoutExpired:
+        msg = "Pembersihan antrian spooler macet melewati batas waktu (non-fatal)."
+        warnings.append(msg)
+        emit(pct, "Pembersihan spooler dilewati.", msg)
+    except Exception as e:
+        msg = f"Pembersihan antrian spooler dilewati: {type(e).__name__}"
+        warnings.append(msg)
+        emit(pct, "Pembersihan spooler dilewati.", msg)
+    return warnings
 
-    # 5. Pastikan KeepPrintedJobs=$true untuk printer fisik yang SUDAH berstatus Shared (tidak auto-share printer lain)
-    shared_printers = [p for p in physical_printers if p.get("shared")]
-    need_keep = [p["name"] for p in shared_printers if not p.get("keep_printed")]
-    if need_keep:
-        emit(76, f"Mengaktifkan KeepPrintedJobs pada {len(need_keep)} printer shared...")
-        kp_res = enable_keep_printed_jobs(need_keep)
-        ok_names = kp_res.get("ok") or []
-        fail_items = kp_res.get("failed") or []
-        if ok_names:
-            emit(
-                80,
-                "KeepPrintedJobs aktif pada printer shared.",
-                f"Cache Cetak Ulang (KeepPrintedJobs) diaktifkan pada: {', '.join(ok_names)}.",
+
+def _restart_spooler_once(emit) -> str:
+    """Menjalankan 1 kali Restart-Service Spooler -Force di akhir proses setup dan memverifikasi RUNNING."""
+    t0 = time.perf_counter()
+    emit(86, "Menyegarkan Print Spooler (Restart-Service Spooler -Force)...", "Menjalankan Restart-Service Spooler -Force (1x)...")
+    try:
+        res = _run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Restart-Service -Name Spooler -Force -ErrorAction Stop"],
+            timeout=25,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()[:120]
+            emit(90, "Mencoba ulang restart Print Spooler...", f"Restart-Service mengembalikan peringatan ({err}); mencoba jalur sc.exe...")
+            _restart_spooler(emit)
+            return _get_spooler_state()
+    except Exception as e:
+        emit(90, "Mencoba ulang restart Print Spooler...", f"Peringatan Restart-Service ({type(e).__name__}); mencoba jalur sc.exe...")
+        _restart_spooler(emit)
+        return _get_spooler_state()
+
+    state = _get_spooler_state()
+    deadline = time.perf_counter() + 10.0
+    while state != "RUNNING" and time.perf_counter() < deadline:
+        time.sleep(0.5)
+        state = _get_spooler_state()
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    if state == "RUNNING":
+        emit(96, "Print Spooler aktif kembali.", f"Print Spooler berhasil di-restart dan aktif ({elapsed} dtk).")
+    else:
+        emit(96, f"Status Print Spooler: {state}.", f"Peringatan: status Print Spooler masih {state} setelah {elapsed} dtk.")
+    return state
+
+
+def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
+    """Otomatisasi pengaturan Windows Printer dalam 3 mode: 'host', 'client', atau 'hybrid'.
+
+    - Mode Host ('host' / 'hybrid'): Private Network, Firewall File & Printer Sharing (locale-safe),
+      Registry anti-0x0000011b & bebas-password (khusus Private), akun lokal Guest (khusus Private),
+      reset WorkOffline khusus printer fisik, dan pastikan KeepPrintedJobs=$true untuk printer shared.
+    - Mode Client ('client' / 'hybrid'): Private Network, Registry sisi Client (khusus Private:
+      RpcAuthnLevelPrivacyEnabled=0, AllowInsecureGuestAuth=1, EnableInsecureGuestLogons=1,
+      RestrictDriverInstallationToAdministrators=0), dan pembersihan antrian spooler macet non-fatal.
+    - Diakhiri 1 kali Restart-Service Spooler -Force.
+    """
+    mode_clean = str(mode or "hybrid").strip().lower()
+    if mode_clean not in ("host", "client", "hybrid"):
+        mode_clean = "hybrid"
+
+    mode_labels = {
+        "host": "Mode Host",
+        "client": "Mode Client",
+        "hybrid": "Mode Hybrid (Host + Client)",
+    }
+    mode_label = mode_labels[mode_clean]
+
+    logs = []
+    warnings = []
+    t_total = time.perf_counter()
+
+    def report(pct: int, stage: str, log_line: str = ""):
+        if log_line:
+            logs.append(log_line)
+        if emit:
+            try:
+                emit(pct, stage, log_line)
+            except Exception:
+                pass
+
+    if not is_windows():
+        msg = "Setup Printer Otomatis hanya berjalan di Windows."
+        report(0, msg, msg)
+        return {"ok": False, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": msg}
+
+    if not is_admin():
+        msg = f"Butuh akses Administrator untuk menjalankan Setup Printer ({mode_label})."
+        report(0, msg, msg)
+        return {"ok": False, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": msg}
+
+    report(
+        5,
+        f"Memulai Setup Printer — {mode_label}...",
+        f"Validasi akses Administrator berhasil. Memulai Setup Printer ({mode_label}).",
+    )
+
+    # 1. Profil jaringan Public -> Private (berlaku untuk semua mode)
+    warnings.extend(_set_public_networks_private(report))
+    is_private, detected_cats, priv_warn = _is_private_network_active()
+    if priv_warn:
+        warnings.append(priv_warn)
+    if not is_private:
+        skip_msg = (
+            f"Pengaturan Registry bebas-password/Guest dilewati demi keamanan karena jaringan "
+            f"belum berprofil Private (profil terdeteksi: {detected_cats})."
+        )
+        report(24, "Registry/Guest dilewati (jaringan non-Private).", skip_msg)
+
+    # 2. Langkah khusus Mode Host (host & hybrid)
+    if mode_clean in ("host", "hybrid"):
+        warnings.extend(_enable_host_firewall_locale_safe(report))
+
+        if is_private:
+            report(46, "Menerapkan Registry Host (anti-0x0000011b & bebas-password)...")
+            host_reg_commands = [
+                (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
+                (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol", 1),
+                (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcProtocols", 7),
+                (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
+                (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
+                (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
+                (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "RestrictNullSessAccess", 0),
+            ]
+            _, host_reg_warn = _apply_registry_batch(host_reg_commands, "Host", 54, report)
+            warnings.extend(host_reg_warn)
+
+            # Aktifkan akun lokal Guest bila nonaktif (hanya jaringan Private, non-fatal)
+            try:
+                ps_guest = (
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                    "$g = Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue; "
+                    "if ($null -eq $g) { Write-Output 'GUEST_NA' } "
+                    "elseif (-not $g.Enabled) { Enable-LocalUser -Name 'Guest' -ErrorAction Stop; Write-Output 'GUEST_ENABLED' } "
+                    "else { Write-Output 'GUEST_ON' }"
+                )
+                rg = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_guest], timeout=10)
+                out_g = (rg.stdout or "").strip()
+                if "GUEST_ENABLED" in out_g:
+                    report(58, "Akun lokal Guest diaktifkan.", "Akun lokal Guest diaktifkan pada jaringan Private (tanpa Password Protected Sharing).")
+                elif "GUEST_ON" in out_g:
+                    report(58, "Akun lokal Guest sudah aktif.", "Akun lokal Guest sudah aktif di jaringan Private.")
+            except Exception as e:
+                msg = f"Aktivasi akun lokal Guest dilewati (non-fatal): {type(e).__name__}"
+                warnings.append(msg)
+                report(58, "Aktivasi akun Guest dilewati.", msg)
+
+        # Reset WorkOffline khusus printer fisik lokal + pastikan KeepPrintedJobs pada printer yg sudah Shared
+        physical_printers = detect_physical_printers()
+        warnings.extend(_clear_physical_printers_offline_flag(physical_printers, report))
+
+        shared_printers = [p for p in physical_printers if p.get("shared")]
+        need_keep = [p["name"] for p in shared_printers if not p.get("keep_printed")]
+        if need_keep:
+            report(74, f"Mengaktifkan KeepPrintedJobs pada {len(need_keep)} printer shared...")
+            kp_res = enable_keep_printed_jobs(need_keep)
+            ok_names = kp_res.get("ok") or []
+            fail_items = kp_res.get("failed") or []
+            if ok_names:
+                report(
+                    75,
+                    "KeepPrintedJobs aktif pada printer shared.",
+                    f"Cache Cetak Ulang (KeepPrintedJobs) diaktifkan pada: {', '.join(ok_names)}.",
+                )
+            for fname, ferr in fail_items:
+                msg = f"Gagal aktifkan KeepPrintedJobs pada '{fname}': {ferr}"
+                warnings.append(msg)
+                report(75, "Peringatan KeepPrintedJobs.", msg)
+        elif shared_printers:
+            report(
+                75,
+                "KeepPrintedJobs printer shared sudah aktif.",
+                f"Cache Cetak Ulang (KeepPrintedJobs) sudah aktif pada {len(shared_printers)} printer shared.",
             )
-        for fname, ferr in fail_items:
-            msg = f"Gagal aktifkan KeepPrintedJobs pada '{fname}': {ferr}"
-            warnings.append(msg)
-            emit(80, "Peringatan KeepPrintedJobs.", msg)
-    elif shared_printers:
-        emit(80, "KeepPrintedJobs printer shared sudah aktif.", f"Cache Cetak Ulang (KeepPrintedJobs) sudah aktif pada {len(shared_printers)} printer shared.")
-    else:
-        emit(80, "Tidak ada printer shared (tidak auto-share).", "Belum ada printer berstatus Shared (Setup Host tidak men-share printer secara otomatis).")
+        else:
+            report(
+                75,
+                "Tidak ada printer shared (tidak auto-share).",
+                "Belum ada printer berstatus Shared (Setup tidak men-share printer secara otomatis).",
+            )
 
-    # 6. Restart Print Spooler & verifikasi RUNNING
-    _restart_spooler(emit)
-    final_state = _get_spooler_state()
+    # 3. Langkah khusus Mode Client (client & hybrid)
+    if mode_clean in ("client", "hybrid"):
+        if is_private:
+            pct_client_start = 45 if mode_clean == "client" else 76
+            pct_client_done = 65 if mode_clean == "client" else 79
+            report(pct_client_start, "Menerapkan Registry sisi Client (anti-0x0000011b, Guest, PointAndPrint)...")
+            client_reg_commands = [
+                (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
+                (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1),
+                (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "EnableInsecureGuestLogons", 1),
+                (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0),
+            ]
+            _, client_reg_warn = _apply_registry_batch(client_reg_commands, "Client", pct_client_done, report)
+            warnings.extend(client_reg_warn)
+
+        pct_clean = 78 if mode_clean == "client" else 82
+        warnings.extend(_clean_stuck_spooler_jobs(report, pct=pct_clean))
+
+    # 4. Akhiri dengan 1 kali Restart-Service Spooler -Force
+    final_state = _restart_spooler_once(report)
     total_elapsed = round(time.perf_counter() - t_total, 2)
 
     if final_state != "RUNNING":
         summary = (
-            f"Setup Host selesai sebagian ({total_elapsed} dtk), namun layanan Print Spooler "
+            f"Setup {mode_label} selesai sebagian ({total_elapsed} dtk), namun layanan Print Spooler "
             f"berstatus {final_state}. Coba jalankan layanan 'Print Spooler' di services.msc atau restart PC."
         )
         warnings.append(summary)
-        emit(100, summary, summary)
-        return {"ok": False, "warnings": warnings, "logs": logs, "summary": summary}
+        report(100, summary, summary)
+        return {"ok": False, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": summary}
 
     if warnings:
         summary = (
-            f"Setup Host Printer selesai dalam {total_elapsed} dtk dengan {len(warnings)} peringatan "
+            f"Setup {mode_label} selesai dalam {total_elapsed} dtk dengan {len(warnings)} peringatan "
             "(cek tab Log untuk detail)."
         )
     else:
-        summary = f"Setup Host Printer 1-Klik selesai tanpa kendala ({total_elapsed} dtk)."
-    emit(100, summary, summary)
-    return {"ok": True, "warnings": warnings, "logs": logs, "summary": summary}
+        summary = f"Setup {mode_label} selesai tanpa kendala ({total_elapsed} dtk)."
+    report(100, summary, summary)
+    return {"ok": True, "mode": mode_clean, "warnings": warnings, "logs": logs, "summary": summary}
+
+
+def setup_host_printer_environment(progress_cb=None) -> dict:
+    """Wrapper kompatibilitas untuk pemanggil lama (menjalankan setup_printer_environment mode 'host')."""
+    return setup_printer_environment(mode="host", emit=progress_cb)
 
 
 def _is_printer_connected(host_ip: str, share_name: str) -> bool:
