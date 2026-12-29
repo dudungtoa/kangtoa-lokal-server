@@ -4,7 +4,8 @@ from PySide6.QtCore import QTimer, QUrl, Qt, QThread, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QStyledItemDelegate, QVBoxLayout, QWidget
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QStyledItemDelegate, QVBoxLayout, QWidget
 )
 from core.i18n import tr
 from core.localsend_sync import (
@@ -82,6 +83,18 @@ def _progress_color(state: str) -> str:
     if state == "error":
         return "#DC2626"
     return "#2AABEE"
+
+
+def _setup_help_btn_style(theme: str) -> str:
+    if theme == "light":
+        bg, fg = "#E0F2FE", "#0284C7"
+    else:
+        bg, fg = "#243447", "#2AABEE"
+    return (
+        f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; "
+        "border-radius: 17px; font-size: 13px; font-weight: 700; padding: 0px; }"
+        "QPushButton:hover { background-color: #2AABEE; color: #FFFFFF; }"
+    )
 
 
 def _is_retained_job(job: dict) -> bool:
@@ -523,9 +536,12 @@ class PrinterPage(QWidget):
         # Baris aksi pinned: Dropdown 3 Mode (Host / Client / Hybrid) + Terapkan Setup + ikon panduan (?)
         setup_row = QHBoxLayout()
         setup_row.setSpacing(6)
+        setup_row.setAlignment(Qt.AlignVCenter)
         self.setup_mode_combo = QComboBox()
         self.setup_mode_combo.setItemDelegate(QStyledItemDelegate(self.setup_mode_combo))
-        self.setup_mode_combo.setMinimumHeight(28)
+        self.setup_mode_combo.setFixedHeight(34)
+        self.setup_mode_combo.setMinimumWidth(140)
+        self.setup_mode_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setup_mode_combo.setCursor(Qt.PointingHandCursor)
         self.setup_mode_combo.addItem(tr("printer_mode_host", self._lang), "host")
         self.setup_mode_combo.addItem(tr("printer_mode_client", self._lang), "client")
@@ -538,20 +554,24 @@ class PrinterPage(QWidget):
 
         self.host_setup_btn = QPushButton(tr("printer_host_setup", self._lang))
         self.host_setup_btn.setObjectName("PrimaryBtn")
-        self.host_setup_btn.setMinimumHeight(28)
+        self.host_setup_btn.setFixedHeight(34)
+        self.host_setup_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.host_setup_btn.setStyleSheet("QPushButton#PrimaryBtn { padding: 0px 14px; font-size: 12px; }")
         self.host_setup_btn.setCursor(Qt.PointingHandCursor)
         self.host_setup_btn.setToolTip(tr("printer_host_setup_tip", self._lang))
         self.host_setup_btn.clicked.connect(self._run_host_setup)
-        setup_row.addWidget(self.host_setup_btn)
+        setup_row.addWidget(self.host_setup_btn, 0)
 
         self.host_setup_help_btn = QPushButton("?")
-        self.host_setup_help_btn.setObjectName("HelpBtn")
+        self.host_setup_help_btn.setFixedSize(34, 34)
+        self.host_setup_help_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.host_setup_help_btn.setStyleSheet(_setup_help_btn_style(self._theme))
         self.host_setup_help_btn.setCursor(Qt.PointingHandCursor)
         self.host_setup_help_btn.setToolTip(tr("printer_host_setup_help_tip", self._lang))
         self.host_setup_help_btn.clicked.connect(
             lambda: HelpDialog("host_setup", self._theme, self, lang=self._lang).exec()
         )
-        setup_row.addWidget(self.host_setup_help_btn)
+        setup_row.addWidget(self.host_setup_help_btn, 0)
         s_lay.addLayout(setup_row)
 
         self.action_status = QLabel("Siap mengelola printer fisik dan antrian cetak.")
@@ -632,6 +652,8 @@ class PrinterPage(QWidget):
         self.progress_bar.setStyleSheet(
             _progress_style(self._theme, _progress_color(self._progress_state))
         )
+        if hasattr(self, "host_setup_help_btn"):
+            self.host_setup_help_btn.setStyleSheet(_setup_help_btn_style(self._theme))
         self._render_host_cards()
         self._render_queue_cards()
         self._render_recent_jobs()
