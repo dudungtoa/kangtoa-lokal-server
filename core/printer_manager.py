@@ -1091,6 +1091,293 @@ def _apply_registry_batch(reg_commands: list, label: str, pct: int, emit) -> tup
     return (changed_count > 0), warnings
 
 
+def detect_or_clean_host_credentials(host_ip: str = "", clean: bool = False) -> dict:
+    """Mendeteksi (dan opsional membersihkan) entri kredensial Windows (cmdkey) untuk IP Host LAN.
+
+    Bersifat ringan dan non-fatal. Jika clean=False, hanya melaporkan target IP LAN yang tersimpan
+    tanpa menghapus kredensial pengguna tanpa izin.
+    """
+    result = {"found": [], "deleted": [], "errors": []}
+    if not is_windows():
+        return result
+
+    ip_filter = str(host_ip or "").strip()
+    try:
+        res = _run_cmd(["cmdkey", "/list"], timeout=8)
+        if res.returncode != 0:
+            return result
+        lan_re = re.compile(
+            r"(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})"
+        )
+        for raw_line in (res.stdout or "").splitlines():
+            m = re.search(r"Target:\s*(.+)$", raw_line.strip(), re.IGNORECASE)
+            if not m:
+                continue
+            target_raw = m.group(1).strip()
+            target_clean = re.sub(r"^(?:Domain|LegacyGeneric|Generic):target=", "", target_raw, flags=re.IGNORECASE).strip()
+            if ip_filter:
+                if ip_filter not in target_clean:
+                    continue
+            elif not lan_re.search(target_clean):
+                continue
+            if target_clean not in result["found"]:
+                result["found"].append(target_clean)
+
+        if clean and result["found"]:
+            for target in result["found"]:
+                try:
+                    rd = _run_cmd(["cmdkey", f"/delete:{target}"], timeout=8)
+                    if rd.returncode == 0:
+                        result["deleted"].append(target)
+                    else:
+                        err = (rd.stderr or rd.stdout).strip()[:100] or f"kode {rd.returncode}"
+                        result["errors"].append((target, err))
+                except Exception as e:
+                    result["errors"].append((target, type(e).__name__))
+    except Exception as e:
+        result["errors"].append(("cmdkey", type(e).__name__))
+    return result
+
+
+def _grant_guest_network_logon_if_private(emit, pct: int = 58, is_private: bool = None) -> tuple:
+    """Mengatasi error 0x00000569 (ERROR_LOGON_TYPE_NOT_GRANTED) pada Host/Hybrid khusus jaringan Private.
+
+    Langkah non-fatal:
+    1. Export kebijakan USER_RIGHTS via secedit -> izinkan Guest (*S-1-5-32-546) & Everyone (*S-1-1-0)
+       pada SeNetworkLogonRight dan hapus Guest dari SeDenyNetworkLogonRight -> secedit /configure.
+    2. Pastikan akun lokal Guest aktif dan tanpa password.
+    3. Verifikasi kunci Registry bebas-password (LimitBlankPasswordUse=0, everyoneincludesanonymous=1,
+       restrictanonymous=0, RestrictNullSessAccess=0).
+
+    Mengembalikan (changed: bool, warnings: list[str]).
+    """
+    warnings = []
+    changed = False
+
+    if is_private is None:
+        is_private, detected_cats, priv_warn = _is_private_network_active()
+        if priv_warn:
+            warnings.append(priv_warn)
+    else:
+        detected_cats = "Private" if is_private else "non-Private"
+
+    if not is_private:
+        msg = (
+            f"Perbaikan izin Guest Network Logon (anti-0x00000569) dilewati demi keamanan karena "
+            f"jaringan belum berprofil Private ({detected_cats})."
+        )
+        emit(pct, "Izin Guest Network Logon dilewati (non-Private).", msg)
+        return False, warnings
+
+    # 1. Perbarui SeNetworkLogonRight & SeDenyNetworkLogonRight melalui secedit (UTF-16 LE)
+    emit(pct, "Memeriksa kebijakan SeNetworkLogonRight (anti-0x00000569)...")
+    ps_secedit = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$tmpId = [guid]::NewGuid().ToString('N').Substring(0,8); "
+        "$inf = Join-Path $env:TEMP ('kls_sec_' + $tmpId + '.inf'); "
+        "$sdb = Join-Path $env:TEMP ('kls_sec_' + $tmpId + '.sdb'); "
+        "$log = Join-Path $env:TEMP ('kls_sec_' + $tmpId + '.log'); "
+        "try { "
+        "& secedit.exe /export /areas USER_RIGHTS /cfg $inf /quiet 2>&1 | Out-Null; "
+        "if ($LASTEXITCODE -ne 0 -or -not (Test-Path $inf)) { Write-Output ('ERR|secedit export gagal (kode ' + $LASTEXITCODE + ')'); exit 0 }; "
+        "$lines = @(Get-Content -Path $inf -Encoding Unicode); "
+        "$changed = $false; "
+        "$hasAllow = $false; "
+        "$inPriv = $false; "
+        "$out = New-Object System.Collections.Generic.List[string]; "
+        "foreach ($ln in $lines) { "
+        "$trim = $ln.Trim(); "
+        "if ($trim -match '^\\[(.+)\\]$') { "
+        "if ($inPriv -and -not $hasAllow) { "
+        "$out.Add('SeNetworkLogonRight = *S-1-1-0,*S-1-5-32-544,*S-1-5-32-545,*S-1-5-32-546'); "
+        "$hasAllow = $true; $changed = $true "
+        "}; "
+        "$inPriv = ($Matches[1] -ieq 'Privilege Rights'); "
+        "$out.Add($ln); continue "
+        "}; "
+        "if ($inPriv -and $trim -match '^SeNetworkLogonRight\\s*=\\s*(.*)$') { "
+        "$hasAllow = $true; "
+        "$items = @($Matches[1].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }); "
+        "$newItems = New-Object System.Collections.Generic.List[string]; "
+        "foreach ($it in $items) { $newItems.Add($it) }; "
+        "$hasEveryone = ($items | Where-Object { $_ -ieq '*S-1-1-0' -or $_ -ieq 'Everyone' }).Count -gt 0; "
+        "$hasGuestGrp = ($items | Where-Object { $_ -ieq '*S-1-5-32-546' -or $_ -ieq 'Guest' -or $_ -ieq 'Guests' }).Count -gt 0; "
+        "if (-not $hasEveryone) { $newItems.Add('*S-1-1-0'); $changed = $true }; "
+        "if (-not $hasGuestGrp) { $newItems.Add('*S-1-5-32-546'); $changed = $true }; "
+        "$out.Add('SeNetworkLogonRight = ' + ($newItems -join ',')); continue "
+        "}; "
+        "if ($inPriv -and $trim -match '^SeDenyNetworkLogonRight\\s*=\\s*(.*)$') { "
+        "$items = @($Matches[1].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }); "
+        "$kept = @($items | Where-Object { "
+        "$low = $_.ToLower(); "
+        "($low -ne 'guest') -and ($low -ne 'guests') -and ($low -ne '*s-1-5-32-546') -and ($low -notmatch '^\\*s-1-5-21-[0-9-]+-501$') "
+        "}); "
+        "if ($kept.Count -ne $items.Count) { $changed = $true }; "
+        "$out.Add('SeDenyNetworkLogonRight = ' + ($kept -join ',')); continue "
+        "}; "
+        "$out.Add($ln) "
+        "}; "
+        "if ($inPriv -and -not $hasAllow) { "
+        "$out.Add('SeNetworkLogonRight = *S-1-1-0,*S-1-5-32-544,*S-1-5-32-545,*S-1-5-32-546'); "
+        "$changed = $true "
+        "}; "
+        "if (-not $changed) { Write-Output 'ALREADY_OK'; exit 0 }; "
+        "Set-Content -Path $inf -Value $out -Encoding Unicode; "
+        "& secedit.exe /configure /db $sdb /cfg $inf /areas USER_RIGHTS /log $log /quiet 2>&1 | Out-Null; "
+        "if ($LASTEXITCODE -eq 0) { Write-Output 'UPDATED' } "
+        "else { Write-Output ('ERR|secedit configure gagal (kode ' + $LASTEXITCODE + ')') } "
+        "} catch { "
+        "Write-Output ('ERR|' + $_.Exception.Message) "
+        "} finally { "
+        "Remove-Item -Path $inf, $sdb, $log -Force -ErrorAction SilentlyContinue "
+        "}"
+    )
+    t_sec = time.perf_counter()
+    try:
+        r_sec = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_secedit], timeout=25)
+        sec_elapsed = round(time.perf_counter() - t_sec, 2)
+        sec_status = ""
+        sec_err = ""
+        for ln in (r_sec.stdout or "").splitlines():
+            s = ln.strip()
+            if s in ("UPDATED", "ALREADY_OK"):
+                sec_status = s
+                break
+            if s.startswith("ERR|"):
+                sec_err = s.split("|", 1)[1].strip()[:120]
+        if sec_status == "UPDATED":
+            changed = True
+            emit(
+                pct,
+                "Izin Guest Network Logon (0x00000569) diperbarui.",
+                f"Kebijakan lokal diperbarui (secedit): Guest dihapus dari SeDenyNetworkLogonRight & diizinkan di SeNetworkLogonRight ({sec_elapsed} dtk).",
+            )
+        elif sec_status == "ALREADY_OK":
+            emit(
+                pct,
+                "Izin Guest Network Logon sudah sesuai.",
+                f"Kebijakan SeNetworkLogonRight / SeDenyNetworkLogonRight sudah mengizinkan Guest & Everyone ({sec_elapsed} dtk).",
+            )
+        else:
+            err_msg = sec_err or (r_sec.stderr or r_sec.stdout).strip()[:120] or "respons tidak diketahui"
+            msg = f"Peringatan konfigurasi secedit (0x00000569): {err_msg}"
+            warnings.append(msg)
+            emit(pct, "Peringatan izin Guest Network Logon.", msg)
+    except subprocess.TimeoutExpired:
+        msg = "Konfigurasi secedit (anti-0x00000569) melewati batas waktu 25 dtk (non-fatal)."
+        warnings.append(msg)
+        emit(pct, "Peringatan izin Guest Network Logon.", msg)
+    except Exception as e:
+        msg = f"Konfigurasi secedit dilewati (non-fatal): {type(e).__name__}"
+        warnings.append(msg)
+        emit(pct, "Peringatan izin Guest Network Logon.", msg)
+
+    # 2. Pastikan akun lokal Guest aktif dan tanpa password
+    try:
+        ps_guest = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$g = Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue; "
+            "if ($null -eq $g) { "
+            "& net.exe user Guest /active:yes 2>$null | Out-Null; "
+            "if ($LASTEXITCODE -eq 0) { & net.exe user Guest \"\" 2>$null | Out-Null; Write-Output 'GUEST_ENABLED' } "
+            "else { Write-Output 'GUEST_NA' } "
+            "} elseif (-not $g.Enabled) { "
+            "Enable-LocalUser -Name 'Guest' -ErrorAction Stop; "
+            "try { Set-LocalUser -Name 'Guest' -Password ([securestring]::new()) -ErrorAction SilentlyContinue } catch {}; "
+            "Write-Output 'GUEST_ENABLED' "
+            "} else { "
+            "Write-Output 'GUEST_ON' "
+            "}"
+        )
+        rg = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_guest], timeout=12)
+        out_g = (rg.stdout or "").strip()
+        if "GUEST_ENABLED" in out_g:
+            changed = True
+            emit(pct, "Akun lokal Guest aktif (tanpa password).", "Akun lokal Guest diaktifkan tanpa password pada jaringan Private.")
+        elif "GUEST_ON" in out_g:
+            emit(pct, "Akun lokal Guest sudah aktif.", "Akun lokal Guest sudah aktif di jaringan Private.")
+    except Exception as e:
+        msg = f"Aktivasi akun lokal Guest dilewati (non-fatal): {type(e).__name__}"
+        warnings.append(msg)
+        emit(pct, "Aktivasi akun Guest dilewati.", msg)
+
+    # 3. Verifikasi kunci Registry bebas-password Host
+    lsa_keys = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "RestrictNullSessAccess", 0),
+    ]
+    lsa_changed, lsa_warn = _apply_registry_batch(lsa_keys, "Guest/LSA", pct, emit)
+    if lsa_changed:
+        changed = True
+    warnings.extend(lsa_warn)
+
+    return changed, warnings
+
+
+def _prepare_client_guest_access_if_private(
+    emit,
+    pct: int = 65,
+    is_private: bool = None,
+    clean_host_ip: str = "",
+) -> tuple:
+    """Memastikan Registry akses Guest sisi Client & mendeteksi kredensial Windows lama (cmdkey) di jaringan Private.
+
+    Mengembalikan (changed: bool, warnings: list[str]).
+    """
+    warnings = []
+    changed = False
+
+    if is_private is None:
+        is_private, detected_cats, priv_warn = _is_private_network_active()
+        if priv_warn:
+            warnings.append(priv_warn)
+    else:
+        detected_cats = "Private" if is_private else "non-Private"
+
+    if not is_private:
+        msg = (
+            f"Pengaturan akses Guest sisi Client dilewati demi keamanan karena jaringan "
+            f"belum berprofil Private ({detected_cats})."
+        )
+        emit(pct, "Pengaturan Client dilewati (non-Private).", msg)
+        return False, warnings
+
+    client_reg_commands = [
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1),
+        (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "EnableInsecureGuestLogons", 1),
+        (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0),
+    ]
+    client_reg_changed, client_reg_warn = _apply_registry_batch(client_reg_commands, "Client", pct, emit)
+    if client_reg_changed:
+        changed = True
+    warnings.extend(client_reg_warn)
+
+    # Deteksi kredensial tersimpan lama di Windows Credential Manager (cmdkey /list) secara non-fatal
+    cred_info = detect_or_clean_host_credentials(host_ip=clean_host_ip, clean=bool(clean_host_ip))
+    found_creds = cred_info.get("found") or []
+    deleted_creds = cred_info.get("deleted") or []
+    if deleted_creds:
+        changed = True
+        emit(
+            pct,
+            "Kredensial lama IP Host dibersihkan.",
+            f"Membersihkan {len(deleted_creds)} entri kredensial lama (cmdkey): {', '.join(deleted_creds)}.",
+        )
+    elif found_creds:
+        sample = ", ".join(found_creds[:3])
+        emit(
+            pct,
+            "Pemeriksaan kredensial Client selesai.",
+            f"Info cmdkey: ditemukan {len(found_creds)} kredensial tersimpan untuk IP lokal ({sample}). "
+            "Jika sambungan masih error 0x00000569 atau meminta sandi lama, hapus entri tersebut di Windows Credential Manager.",
+        )
+
+    return changed, warnings
+
+
 def _clean_stuck_spooler_jobs(emit, pct: int = 76) -> list:
     """Membersihkan antrian cetak yang macet/error secara non-fatal tanpa menghapus cache KeepPrintedJobs."""
     warnings = []
@@ -1429,26 +1716,13 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
                 any_changed = True
             warnings.extend(host_reg_warn)
 
-            # Aktifkan akun lokal Guest bila nonaktif (hanya jaringan Private, non-fatal)
-            try:
-                ps_guest = (
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                    "$g = Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue; "
-                    "if ($null -eq $g) { Write-Output 'GUEST_NA' } "
-                    "elseif (-not $g.Enabled) { Enable-LocalUser -Name 'Guest' -ErrorAction Stop; Write-Output 'GUEST_ENABLED' } "
-                    "else { Write-Output 'GUEST_ON' }"
-                )
-                rg = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_guest], timeout=10)
-                out_g = (rg.stdout or "").strip()
-                if "GUEST_ENABLED" in out_g:
-                    any_changed = True
-                    report(58, "Akun lokal Guest diaktifkan.", "Akun lokal Guest diaktifkan pada jaringan Private (tanpa Password Protected Sharing).")
-                elif "GUEST_ON" in out_g:
-                    report(58, "Akun lokal Guest sudah aktif.", "Akun lokal Guest sudah aktif di jaringan Private.")
-            except Exception as e:
-                msg = f"Aktivasi akun lokal Guest dilewati (non-fatal): {type(e).__name__}"
-                warnings.append(msg)
-                report(58, "Aktivasi akun Guest dilewati.", msg)
+            # Atasi 0x00000569 (SeNetworkLogonRight / SeDenyNetworkLogonRight) + akun lokal Guest + verifikasi LSA
+            guest_logon_changed, guest_logon_warn = _grant_guest_network_logon_if_private(
+                report, pct=58, is_private=is_private
+            )
+            if guest_logon_changed:
+                any_changed = True
+            warnings.extend(guest_logon_warn)
 
         # Reset WorkOffline khusus printer fisik lokal + pastikan KeepPrintedJobs pada printer yg sudah Shared
         physical_printers = detect_physical_printers()
@@ -1493,14 +1767,10 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
         if is_private:
             pct_client_start = 45 if mode_clean == "client" else 76
             pct_client_done = 65 if mode_clean == "client" else 79
-            report(pct_client_start, "Menerapkan Registry sisi Client (anti-0x0000011b, Guest, PointAndPrint)...")
-            client_reg_commands = [
-                (r"HKLM\SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0),
-                (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1),
-                (r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "EnableInsecureGuestLogons", 1),
-                (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0),
-            ]
-            client_reg_changed, client_reg_warn = _apply_registry_batch(client_reg_commands, "Client", pct_client_done, report)
+            report(pct_client_start, "Menerapkan akses Guest & Registry sisi Client (anti-0x0000011b & 0x00000569)...")
+            client_reg_changed, client_reg_warn = _prepare_client_guest_access_if_private(
+                report, pct=pct_client_done, is_private=is_private
+            )
             if client_reg_changed:
                 any_changed = True
             warnings.extend(client_reg_warn)
