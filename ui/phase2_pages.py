@@ -258,16 +258,22 @@ class ConnectPrinterWorker(QThread):
     progress = Signal(int, str, str)
     done = Signal(dict)
 
-    def __init__(self, host_ip: str, share_name: str):
+    def __init__(self, host_ip: str, share_name: str, host_name: str = "", printer_name: str = "", driver_name: str = ""):
         super().__init__()
         self.host_ip = host_ip
         self.share_name = share_name
+        self.host_name = host_name
+        self.printer_name = printer_name
+        self.driver_name = driver_name
 
     def run(self):
         res = connect_shared_printer(
             self.host_ip,
             self.share_name,
             progress_cb=lambda pct, stage, line: self.progress.emit(pct, stage, line),
+            host_name=self.host_name,
+            printer_name=self.printer_name,
+            driver_name=self.driver_name,
         )
         self.done.emit(res)
 
@@ -849,13 +855,22 @@ class PrinterPage(QWidget):
         self._render_host_cards()
         self._render_client_cards()
 
-    def _find_connected_match(self, host_ip: str, share_name: str, printer_name: str) -> str:
-        unc_target = f"\\\\{host_ip}\\{share_name}".lower()
+    def _find_connected_match(self, host_ip: str, share_name: str, printer_name: str, host_name: str = "") -> str:
+        unc_ip = f"\\\\{host_ip}\\{share_name}".lower()
+        unc_host = f"\\\\{host_name}\\{share_name}".lower() if host_name else ""
         name_low = (printer_name or "").lower()
+        host_low = (host_name or "").lower()
         for item in self._connected_net_printers:
             cname = str(item.get("name") or "")
             clow = cname.lower()
-            if unc_target in clow or (host_ip in clow and name_low and name_low in clow):
+            plow = str(item.get("port") or "").lower()
+            if (
+                unc_ip in clow
+                or unc_ip in plow
+                or (unc_host and (unc_host in clow or unc_host in plow))
+                or (host_ip in clow and name_low and name_low in clow)
+                or (host_low and host_low in clow and name_low and name_low in clow)
+            ):
                 return cname
         return ""
 
@@ -1696,8 +1711,9 @@ class PrinterPage(QWidget):
                     d.setWordWrap(True)
                     info.addWidget(d)
 
+                host_net_name = str(host.get("raw_host") or host.get("hostname") or "").strip()
                 matched_name = self._find_connected_match(
-                    host["ip"], p["share_name"], p.get("name", "")
+                    host["ip"], p["share_name"], p.get("name", ""), host_name=host_net_name
                 )
                 row.addLayout(info, 1)
                 if matched_name:
@@ -1724,7 +1740,7 @@ class PrinterPage(QWidget):
                         "centang 'Remember my password', lalu klik OK."
                     )
                     btn.clicked.connect(
-                        lambda _=False, ip=host["ip"], sn=p["share_name"]: self._connect_host(ip, sn)
+                        lambda _=False, ip=host["ip"], sn=p["share_name"], hn=host_net_name, pn=p.get("name", ""), dn=p.get("driver", ""): self._connect_host(ip, sn, hn, pn, dn)
                     )
                     row.addWidget(btn, alignment=Qt.AlignVCenter)
                 self.client_list_layout.addWidget(card)
@@ -1812,7 +1828,7 @@ class PrinterPage(QWidget):
         self.scan_btn.setEnabled(True)
         self.refresh_printers()
 
-    def _connect_host(self, host_ip: str, share_name: str):
+    def _connect_host(self, host_ip: str, share_name: str, host_name: str = "", printer_name: str = "", driver_name: str = ""):
         self._busy = True
         self._busy_target = ("client", f"{host_ip}|{share_name}")
         self._progress_state = "running"
@@ -1826,7 +1842,7 @@ class PrinterPage(QWidget):
             f"[5%] Menyambung ke \\\\{host_ip}\\{share_name} (pemasangan pertama bisa 1-2 menit)..."
         )
 
-        self._connect_worker = ConnectPrinterWorker(host_ip, share_name)
+        self._connect_worker = ConnectPrinterWorker(host_ip, share_name, host_name, printer_name, driver_name)
         self._connect_worker.progress.connect(self._on_worker_progress)
         self._connect_worker.done.connect(self._on_connect_done)
         self._connect_worker.start()
@@ -1841,6 +1857,12 @@ class PrinterPage(QWidget):
             self.progress_bar.setValue(100)
             self.progress_bar.setStyleSheet(_progress_style(self._theme, _progress_color("ok")))
             self.action_status.setText(f"[100%] {last}")
+        elif result.get("needs_driver"):
+            show_toast("Driver Printer Belum Terpasang", last, accent="#F59E0B", theme=self._theme)
+            self._progress_state = "running"
+            self.progress_bar.setValue(100)
+            self.progress_bar.setStyleSheet(_progress_style(self._theme, "#F59E0B"))
+            self.action_status.setText(last)
         else:
             show_toast("Koneksi Gagal", last, accent="#DC2626", theme=self._theme)
             self._progress_state = "error"

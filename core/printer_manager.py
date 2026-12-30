@@ -1693,6 +1693,19 @@ def setup_printer_environment(mode: str = "hybrid", emit=None) -> dict:
         )
         report(24, "Registry/Guest dilewati (jaringan non-Private).", skip_msg)
 
+    # 1b. Terapkan 3 kunci Registry RPC over Named Pipes (Host, Client, dan Hybrid — khusus jaringan Private)
+    if is_private:
+        report(30, "Menerapkan kebijakan RPC over Named Pipes (anti-blokir RPC Windows 10/11)...")
+        rpc_named_pipe_commands = [
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcUseNamedPipeProtocol", 1),
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcProtocols", 7),
+            (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\RPC", "RpcAuthentication", 0),
+        ]
+        rpc_changed, rpc_warn = _apply_registry_batch(rpc_named_pipe_commands, "RPC Named Pipes", 34, report)
+        if rpc_changed:
+            any_changed = True
+        warnings.extend(rpc_warn)
+
     # 2. Langkah khusus Mode Host (host & hybrid)
     if mode_clean in ("host", "hybrid"):
         log_idx_before_fw = len(logs)
@@ -1843,22 +1856,253 @@ def setup_host_printer_environment(progress_cb=None) -> dict:
     return setup_printer_environment(mode="host", emit=progress_cb)
 
 
-def _is_printer_connected(host_ip: str, share_name: str) -> bool:
-    """Memeriksa langsung ke Windows Spooler (Get-Printer) apakah printer UNC sudah terpasang."""
+def _is_printer_connected(host_ip: str, share_name: str, host_name: str = "") -> bool:
+    """Memeriksa langsung ke Windows Spooler (Get-Printer) apakah printer UNC / Local Port sudah terpasang."""
     ip_clean = (host_ip or "").strip().lower()
+    host_clean = (host_name or "").strip().lower()
     share_clean = (share_name or "").strip().lower()
-    if not ip_clean or not share_clean:
+    if (not ip_clean and not host_clean) or not share_clean:
         return False
-    unc_target = f"\\\\{ip_clean}\\{share_clean}"
+    targets = []
+    if ip_clean:
+        targets.append((ip_clean, f"\\\\{ip_clean}\\{share_clean}"))
+    if host_clean and host_clean != ip_clean:
+        targets.append((host_clean, f"\\\\{host_clean}\\{share_clean}"))
     for item in detect_connected_network_printers():
         cname = str(item.get("name") or "").lower()
         cport = str(item.get("port") or "").lower()
-        if (
-            unc_target in cname
-            or unc_target in cport
-            or (ip_clean in cname and share_clean in cname)
-        ):
+        for h_tok, unc_target in targets:
+            if (
+                unc_target in cname
+                or unc_target in cport
+                or (h_tok in cname and share_clean in cname)
+            ):
+                return True
+    return False
+
+
+def _match_local_printer_driver(installed_drivers: list, driver_hint: str = "", printer_name: str = "", share_name: str = "") -> str:
+    """Mencocokkan nama driver terpasang di Client terhadap hint driver/nama printer/share dari Host."""
+    skip_kw = ("microsoft print to pdf", "microsoft xps", "fax", "onenote", "generic / text")
+    candidates = [
+        str(d).strip()
+        for d in (installed_drivers or [])
+        if str(d).strip() and not any(kw in str(d).lower() for kw in skip_kw)
+    ]
+    if not candidates:
+        return ""
+
+    hints = [str(h or "").strip() for h in (driver_hint, printer_name, share_name) if str(h or "").strip()]
+    # 1. Exact match (case-insensitive)
+    for h in hints:
+        h_low = h.lower()
+        for d in candidates:
+            if d.lower() == h_low:
+                return d
+    # 2. Direct substring match
+    for h in hints:
+        h_norm = re.sub(r"[_\-]+", " ", h).strip().lower()
+        if len(h_norm) < 4:
+            continue
+        for d in candidates:
+            d_norm = re.sub(r"[_\-]+", " ", d).strip().lower()
+            if h_norm in d_norm or d_norm in h_norm:
+                return d
+    # 3. Token overlap (minimal 2 token bermakna cocok, mis. 'epson' + 'l120' atau 'postek' + 'c168')
+    stop_tokens = {"series", "printer", "kls", "lan", "usb", "driver", "class", "v3", "v4", "copy"}
+    hint_tokens = set()
+    for h in hints:
+        for tok in re.findall(r"[a-z0-9]+", h.lower()):
+            if len(tok) >= 2 and tok not in stop_tokens:
+                hint_tokens.add(tok)
+    best_driver = ""
+    best_score = 0
+    for d in candidates:
+        d_tokens = {tok for tok in re.findall(r"[a-z0-9]+", d.lower()) if len(tok) >= 2 and tok not in stop_tokens}
+        overlap = hint_tokens & d_tokens
+        if len(overlap) >= 2 and len(overlap) > best_score:
+            best_score = len(overlap)
+            best_driver = d
+    return best_driver
+
+
+def _connect_via_local_port(
+    host_ip: str,
+    share_name: str,
+    printer_name: str,
+    driver_name: str,
+    emit,
+    t_total: float,
+) -> dict:
+    """Lapisan cadangan ke-3 (Local Port): buat port lokal \\\\<IP>\\<Share> lalu pasang dengan driver lokal Client."""
+    unc_path = f"\\\\{host_ip.strip()}\\{share_name.strip()}"
+    ps_unc = _ps_quote(unc_path)
+    emit(91, f"Menyiapkan Local Port {unc_path} (jalur anti-blokir RPC)...", f"Menjalankan jalur cadangan Local Port untuk {unc_path}...")
+
+    # 1. Buat Local Port jika belum ada
+    ps_port = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$pName = '{ps_unc}'; "
+        "try { "
+        "$ex = Get-PrinterPort -Name $pName -ErrorAction SilentlyContinue; "
+        "if ($null -eq $ex) { Add-PrinterPort -Name $pName -ErrorAction Stop; Write-Output 'PORT_CREATED' } "
+        "else { Write-Output 'PORT_EXISTS' } "
+        "} catch { Write-Output ('PORT_ERR|' + $_.Exception.Message) }"
+    )
+    try:
+        rp = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_port], timeout=20)
+        port_out = (rp.stdout or "").strip()
+        if "PORT_CREATED" in port_out:
+            emit(93, "Local Port berhasil dibuat.", f"Local Port '{unc_path}' berhasil dibuat di Windows.")
+        elif "PORT_EXISTS" in port_out:
+            emit(93, "Local Port sudah tersedia.", f"Local Port '{unc_path}' sudah ada (dilewati).")
+        else:
+            err_p = ""
+            for ln in port_out.splitlines():
+                if ln.startswith("PORT_ERR|"):
+                    err_p = ln.split("|", 1)[1].strip()[:140]
+                    break
+            err_p = err_p or (rp.stderr or port_out).strip()[:140] or "izin ditolak (coba jalankan sebagai Admin)"
+            msg = f"Gagal menyiapkan Local Port {unc_path}: {err_p}"
+            emit(100, msg, msg)
+            return {"ok": False, "method": "local_port", "port": unc_path, "needs_driver": False}
+    except Exception as e:
+        msg = f"Gagal menyiapkan Local Port {unc_path}: {type(e).__name__}"
+        emit(100, msg, msg)
+        return {"ok": False, "method": "local_port", "port": unc_path, "needs_driver": False}
+
+    # 2. Cari driver printer yang cocok di laptop Client
+    emit(95, "Mencari driver printer yang cocok di laptop ini...")
+    installed_drivers = []
+    ps_drv = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-PrinterDriver -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | ConvertTo-Json -Compress"
+    )
+    try:
+        rd = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_drv], timeout=15)
+        if rd.returncode == 0 and rd.stdout.strip():
+            parsed = json.loads(rd.stdout.strip())
+            installed_drivers = [parsed] if isinstance(parsed, str) else list(parsed or [])
+    except Exception:
+        installed_drivers = []
+
+    matched_driver = _match_local_printer_driver(installed_drivers, driver_name, printer_name, share_name)
+    display_base = (printer_name or share_name).strip()
+    if not matched_driver:
+        total_elapsed = round(time.perf_counter() - t_total, 2)
+        msg = (
+            f"Port jaringan {unc_path} sudah berhasil disiapkan ({total_elapsed} dtk), "
+            f"tetapi driver '{display_base}' belum terinstal di laptop ini. "
+            f"Silakan instal driver '{display_base}' satu kali (atau pilih manual di Settings > Printers & scanners "
+            f"dengan port '{unc_path}'), lalu klik Sambung ulang."
+        )
+        emit(100, msg, msg)
+        return {"ok": False, "method": "local_port", "port": unc_path, "needs_driver": True}
+
+    # 3. Pasang printer memakai Local Port + Driver lokal
+    local_printer_name = f"{display_base} (LAN)"
+    emit(97, f"Memasang '{local_printer_name}' dengan driver lokal...", f"Driver cocok ditemukan: '{matched_driver}'. Memasang '{local_printer_name}' pada port {unc_path}...")
+    ps_add = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$pName = '{_ps_quote(local_printer_name)}'; "
+        f"$dName = '{_ps_quote(matched_driver)}'; "
+        f"$port = '{ps_unc}'; "
+        "try { "
+        "$ex = Get-Printer -Name $pName -ErrorAction SilentlyContinue; "
+        "if ($null -eq $ex) { Add-Printer -Name $pName -DriverName $dName -PortName $port -ErrorAction Stop; Write-Output 'ADDED' } "
+        "else { Set-Printer -Name $pName -PortName $port -ErrorAction Stop; Write-Output 'UPDATED' } "
+        "} catch { Write-Output ('ADD_ERR|' + $_.Exception.Message) }"
+    )
+    try:
+        ra = _run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_add], timeout=25)
+        add_out = (ra.stdout or "").strip()
+        if "ADDED" in add_out or "UPDATED" in add_out or _is_printer_connected(host_ip, share_name):
+            total_elapsed = round(time.perf_counter() - t_total, 2)
+            msg = (
+                f"Berhasil terhubung via jalur Local Port sebagai '{local_printer_name}' "
+                f"(port {unc_path}, driver '{matched_driver}', {total_elapsed} dtk)."
+            )
+            emit(100, msg, msg)
+            return {
+                "ok": True,
+                "method": "local_port",
+                "port": unc_path,
+                "driver": matched_driver,
+                "printer_name": local_printer_name,
+            }
+        err_a = ""
+        for ln in add_out.splitlines():
+            if ln.startswith("ADD_ERR|"):
+                err_a = ln.split("|", 1)[1].strip()[:140]
+                break
+        err_a = err_a or (ra.stderr or add_out).strip()[:140] or "gagal memasang printer lokal"
+        msg = f"Port {unc_path} sudah siap, namun gagal memasang '{local_printer_name}': {err_a}"
+        emit(100, msg, msg)
+        return {"ok": False, "method": "local_port", "port": unc_path, "needs_driver": False}
+    except Exception as e:
+        msg = f"Port {unc_path} sudah siap, namun pemasangan printer gagal: {type(e).__name__}"
+        emit(100, msg, msg)
+        return {"ok": False, "method": "local_port", "port": unc_path, "needs_driver": False}
+
+
+def _try_connect_by_hostname(host_ip: str, share_name: str, host_name: str, emit, t_total: float) -> bool:
+    """Lapisan cadangan ke-2: coba sambungkan printer menggunakan nama komputer Host (\\\\<Hostname>\\<Share>)."""
+    resolved_host = (host_name or "").strip()
+    if not resolved_host or resolved_host == host_ip.strip():
+        try:
+            rev = socket.gethostbyaddr(host_ip.strip())[0]
+            if rev and rev != host_ip.strip():
+                resolved_host = rev.split(".")[0].strip()
+        except Exception:
+            resolved_host = ""
+    if not resolved_host or resolved_host.lower() == host_ip.strip().lower():
+        return False
+
+    unc_host = f"\\\\{resolved_host}\\{share_name.strip()}"
+    emit(82, f"Mencoba sambung via nama Host ({unc_host})...", f"Koneksi IP gagal; mencoba jalur cadangan via nama komputer Host: {unc_host}...")
+    try:
+        res, elapsed = _run_timed([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            f"Add-Printer -ConnectionName '{_ps_quote(unc_host)}'",
+        ], timeout=35)
+        if res.returncode == 0 or _is_printer_connected(host_ip, share_name, resolved_host):
+            total_elapsed = round(time.perf_counter() - t_total, 2)
+            msg = f"Berhasil terhubung ke printer melalui nama Host {unc_host} ({total_elapsed} dtk)."
+            emit(100, msg, msg)
             return True
+    except Exception as e:
+        emit(84, "Mencoba printui.dll via nama Host...", f"Add-Printer via nama Host belum berhasil ({type(e).__name__}); mencoba printui.dll (/q)...")
+
+    proc = None
+    try:
+        t_fb = time.perf_counter()
+        proc = subprocess.Popen(
+            ["rundll32", "printui.dll,PrintUIEntry", "/in", "/q", f"/n{unc_host}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        deadline = t_fb + 30.0
+        while time.perf_counter() < deadline:
+            if _is_printer_connected(host_ip, share_name, resolved_host):
+                _terminate_process_safely(proc)
+                total_elapsed = round(time.perf_counter() - t_total, 2)
+                msg = f"Berhasil terhubung ke printer via nama Host {unc_host} ({total_elapsed} dtk)."
+                emit(100, msg, msg)
+                return True
+            time.sleep(3.0)
+        _terminate_process_safely(proc)
+    except Exception:
+        _terminate_process_safely(proc)
+
+    time.sleep(1.5)
+    if _is_printer_connected(host_ip, share_name, resolved_host):
+        total_elapsed = round(time.perf_counter() - t_total, 2)
+        msg = f"Berhasil terhubung ke printer via nama Host {unc_host} ({total_elapsed} dtk)."
+        emit(100, msg, msg)
+        return True
+    emit(89, "Jalur nama Host belum berhasil; beralih ke Local Port...", f"Koneksi via nama Host {unc_host} belum berhasil.")
     return False
 
 
@@ -1875,7 +2119,14 @@ def _terminate_process_safely(proc: subprocess.Popen) -> None:
             pass
 
 
-def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> dict:
+def connect_shared_printer(
+    host_ip: str,
+    share_name: str,
+    progress_cb=None,
+    host_name: str = "",
+    printer_name: str = "",
+    driver_name: str = "",
+) -> dict:
     logs = []
     t_total = time.perf_counter()
 
@@ -1896,11 +2147,11 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
     unc_path = f"\\\\{host_ip.strip()}\\{share_name.strip()}"
     emit(10, f"Memeriksa status koneksi {unc_path}...", f"Menghubungkan ke {unc_path}...")
 
-    if _is_printer_connected(host_ip, share_name):
+    if _is_printer_connected(host_ip, share_name, host_name):
         total_elapsed = round(time.perf_counter() - t_total, 2)
         msg = f"Printer {unc_path} sudah terpasang dan terhubung di Windows ({total_elapsed} dtk)."
         emit(100, msg, msg)
-        return {"ok": True, "logs": logs}
+        return {"ok": True, "method": "existing", "logs": logs}
 
     if is_admin():
         key_guest = r"HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters"
@@ -1993,22 +2244,23 @@ def connect_shared_printer(host_ip: str, share_name: str, progress_cb=None) -> d
         _terminate_process_safely(proc)
         emit(95, "Memverifikasi status akhir printer...", f"Jalur cadangan printui error: {type(e).__name__}")
 
-    # Pengecekan akhir: beri jeda singkat agar Spooler selesai menulis entri printer sebelum menyatakan gagal
-    emit(97, "Pengecekan akhir status printer di Windows...")
+    # Pengecekan akhir jalur IP: beri jeda singkat agar Spooler selesai menulis entri printer
+    emit(80, "Memverifikasi hasil koneksi jalur IP...")
     time.sleep(1.5)
-    if _is_printer_connected(host_ip, share_name):
+    if _is_printer_connected(host_ip, share_name, host_name):
         total_elapsed = round(time.perf_counter() - t_total, 2)
         msg = f"Berhasil terhubung ke printer {unc_path} (terverifikasi pada pengecekan akhir, {total_elapsed} dtk)."
         emit(100, msg, msg)
-        return {"ok": True, "logs": logs}
+        return {"ok": True, "method": "ip", "logs": logs}
 
-    total_elapsed = round(time.perf_counter() - t_total, 2)
-    msg = (
-        f"Koneksi ke {unc_path} melebihi batas waktu ({total_elapsed} dtk) dan printer belum terdeteksi di Windows. "
-        "Coba klik 'Pindai Ulang' beberapa saat lagi atau periksa driver di Host."
-    )
-    emit(100, msg, msg)
-    return {"ok": False, "logs": logs}
+    # Lapisan Cadangan 2: Coba sambungkan via nama komputer Host (\\<Hostname>\<Share>)
+    if _try_connect_by_hostname(host_ip, share_name, host_name, emit, t_total):
+        return {"ok": True, "method": "hostname", "logs": logs}
+
+    # Lapisan Cadangan 3: Jalur otomatis Local Port (paling kebal terhadap blokir RPC Windows 10/11)
+    lp_res = _connect_via_local_port(host_ip, share_name, printer_name, driver_name, emit, t_total)
+    lp_res["logs"] = logs
+    return lp_res
 
 
 class PrinterHostBroadcaster(QThread):
@@ -2121,6 +2373,7 @@ class PrinterClientListener(QThread):
                         self._hosts[host_ip] = {
                             "ip": host_ip,
                             "hostname": host_name,
+                            "raw_host": str(data.get("raw_host") or host_name),
                             "branch": str(data.get("branch") or "KANTOR-UTAMA"),
                             "printers": data.get("printers") or [],
                             "queues": data.get("queues") or {},
@@ -2141,6 +2394,7 @@ class PrinterClientListener(QThread):
                         {
                             "ip": info["ip"],
                             "hostname": info["hostname"],
+                            "raw_host": info.get("raw_host") or info["hostname"],
                             "branch": info["branch"],
                             "printers": info["printers"],
                             "queues": info.get("queues") or {},
@@ -2163,7 +2417,7 @@ def detect_connected_network_printers() -> list:
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-        "Get-Printer | Where-Object { $_.Type -eq 'Connection' -or $_.Name -like '\\\\*' -or $_.Name -like '* on *' } | "
+        "Get-Printer | Where-Object { $_.Type -eq 'Connection' -or $_.Name -like '\\\\*' -or $_.Name -like '* on *' -or $_.PortName -like '\\\\*' } | "
         "Select-Object Name, PortName, Shared, DriverName | ConvertTo-Json -Compress"
     )
     try:
